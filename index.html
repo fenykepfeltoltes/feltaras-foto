@@ -3,20 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Feltárás fotó</title>
-<meta name="theme-color" content="#0039a6">
+<title>TerraSnap</title>
+<meta name="theme-color" content="#0b3b20">
+<script>/* téma már betöltéskor (villanás nélkül); az app a Beállításokban írja */try{document.documentElement.dataset.theme=localStorage.getItem('ts-theme')||'light'}catch(e){document.documentElement.dataset.theme='light'}</script>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icon-192.png">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Feltárás fotó">
+<meta name="apple-mobile-web-app-title" content="TerraSnap">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header id="top">
   <button id="btnBack" class="hdr-btn" aria-label="Vissza" hidden>‹</button>
-  <div class="hdr-txt"><h1 id="title">Feltárás fotó</h1><span id="sub"></span></div>
+  <img id="logo" class="logo" src="icon.svg" alt="">
+  <div class="hdr-txt"><h1 id="title">TerraSnap</h1><span id="sub"></span></div>
   <span id="net" class="net" title="Kapcsolat"></span>
   <button id="btnSet" class="hdr-btn" aria-label="Beállítások">⚙</button>
 </header>

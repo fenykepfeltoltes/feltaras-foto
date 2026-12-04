@@ -1,5 +1,5 @@
 'use strict';
-/* Feltárás fotó – PWA v0.4
+/* TerraSnap (korábban: Feltárás fotó) – PWA v0.4
  * Több projekt, csapatonkénti listák az irodából (Apps Script), kézi lista tartaléknak, terepi új pontok,
  * kész jelölés és megjegyzés feltárásonként, automatikus feltöltés, tájolás rögzítése.
  * Minden adat a telefonon is megvan (IndexedDB), így offline is működik.
@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.7';
+const VERSION = '0.4.8';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -475,7 +475,7 @@ async function saveToGallery(list) {
 
 // ================= Állapot =================
 const S = {
-  settings: { maxPx: 2048, targetKB: 500, watermark: true, autoUpload: true, code: '', uploadUrl: '', sort: 'id' },
+  settings: { maxPx: 2048, targetKB: 500, watermark: true, autoUpload: true, code: '', uploadUrl: '', sort: 'id', theme: 'light' },
   projects: [],   // { name, tervszam, munka, source: 'server'|'manual', closed, team, error, points:[...], status:{jel:{...}} }
   queue: [],      // szerverre váró jelölések: { qid, project, tervszam, munka, point, kind: 'done'|'note'|'newpoint', value, data, at }
   me: null,       // { name, team }
@@ -747,7 +747,7 @@ async function render() {
   if (seq !== renderSeq) return;
   urls.forEach(u => URL.revokeObjectURL(u)); urls = [];
   $('#title').textContent = scr.title; $('#sub').textContent = scr.sub || '';
-  $('#btnBack').hidden = !scr.back;
+  $('#btnBack').hidden = !scr.back; $('#logo').hidden = !!scr.back;
   $('#view').innerHTML = scr.html; plistHtml = '';
   $('#tabbar').innerHTML = MENU.map(m => {
     const b = m.badge ? m.badge(counts) : 0;
@@ -762,7 +762,7 @@ async function render() {
 const SCREENS = {};
 
 SCREENS.projects = (r, counts) => {
-  if (!S.settings.code) return { title: 'Feltárás fotó', sub: 'Belépés', html: `
+  if (!S.settings.code) return { title: 'TerraSnap', sub: 'Belépés', html: `
     <div class="card">
       <h2>Belépés</h2>
       <p>Írd be az irodától kapott <b>személyes kódot</b>. Elég egyszer: a telefon megjegyzi.</p>
@@ -1047,8 +1047,11 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
     <p>A projekt listáján a <b>📍 Legközelebb</b> gombbal a lista a saját helyedtől mért távolság szerint rendeződik:
       a legközelebbi pont van elöl, mellette a távolság és az égtáj. A lista pár másodpercenként frissül, ahogy mozogsz.
       A koordináta nélküli pontok a lista végén vannak. A <b>Jel szerint</b> gomb visszaállítja a sorrendet.</p>
+    <h2>Sötét mód</h2>
+    <p>Beállítások (⚙) → <b>Megjelenés</b>: Világos, Sötét, vagy Telefon szerint (a telefon sötét módját követi).
+      Erős napfényben a Világos a legjobban olvasható.</p>
     <h2>Iránytű</h2>
-    <p><b>Nyíl a ponthoz:</b> a feltárás képernyőn a kék nyíl a tervezett pont felé mutat, mellette a távolság és az
+    <p><b>Nyíl a ponthoz:</b> a feltárás képernyőn a zöld nyíl a tervezett pont felé mutat, mellette a távolság és az
       égtáj. Tartsd a telefont magad előtt (vízszintesen vagy függőlegesen), és fordulj arra, amerre a nyíl mutat.
       Ha a GPS pontosságán belül vagy, zöld „A ponton vagy” felirat jelenik meg. A nyíl a GPS pontossága miatt
       néhány méteren belül már bizonytalan. Alatta a saját helyed látszik EOV-ban, a GPS pontosságával.</p>
@@ -1060,11 +1063,16 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
     <p>Ha az iroda e-mailben küldi a listát (CSV vagy Excel), a Projektek alján betöltheted. Oszlopok: Jel, Típus, EOV Y, EOV X, Mélység (m), Megjegyzés – csak a Jel kötelező.</p>
   </div>
   <button class="btn secondary" data-act="settings">⚙ Beállítások</button>
-  <p class="hint center">Feltárás fotó v${VERSION}</p>` });
+  <p class="hint center">TerraSnap v${VERSION}</p>` });
 
 SCREENS.settings = () => {
   const st = S.settings;
   return { title: 'Beállítások', back: true, html: `
+    <div class="card">
+      <h2>Megjelenés</h2>
+      <div class="seg">${[['light', 'Világos'], ['dark', 'Sötét'], ['auto', 'Telefon szerint']].map(([v, l]) => `<button data-act="theme" data-o="${v}" class="${(st.theme || 'light') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <p class="hint">A „Telefon szerint” a telefon sötét módját követi. Erős napfényben a Világos a legjobban olvasható.</p>
+    </div>
     <div class="card">
       <h2>Hozzáférés</h2>
       ${S.me ? `<p>Belépve: <b>${esc(S.me.name)}</b>${S.me.team ? ` · csapat: <b>${esc(S.me.team)}</b>` : ''}</p>` : ''}
@@ -1089,6 +1097,13 @@ SCREENS.settings = () => {
     after: async () => { const est = await navigator.storage?.estimate?.(); const el = $('#storageInfo'); if (el && est) el.textContent = `Foglalt tárhely: ${fmtMB(est.usage)}`; } };
 };
 
+// Téma (v0.4.8): világos / sötét / telefon szerint. A localStorage-másolat miatt már betöltéskor jó a szín (index.html).
+function applyTheme() {
+  const t = ['light', 'dark', 'auto'].includes(S.settings.theme) ? S.settings.theme : 'light';
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('ts-theme', t); } catch (e) { /* nem baj */ }
+}
+
 // ================= Műveletek (data-act) =================
 let shot = null; // a "Fotó készítése" gombnyomás pillanatában rögzített tájolás
 const curProject = () => findProject(route.p);
@@ -1099,6 +1114,7 @@ const ACT = {
   'filter': el => { S.filter = el.dataset.f; render(); },
   'changes-seen': async () => { S.changes.forEach(c => { c.seen = true; }); await kvSet('changes', S.changes); render(); },
   'sort': async el => { S.settings.sort = el.dataset.o; await kvSet('settings', S.settings); render(); },
+  'theme': async el => { S.settings.theme = el.dataset.o; applyTheme(); await kvSet('settings', S.settings); render(); },
   'sync': () => sync({ manual: true }),
   'settings': () => go({ s: 'settings' }),
   'import': () => $('#inList').click(),
@@ -1286,6 +1302,7 @@ async function migrateV03() { // a v0.3 egyetlen listája kézi projektté alaku
 }
 async function init() {
   S.settings = { ...S.settings, ...((await kvGet('settings')) || {}) };
+  applyTheme();
   S.projects = (await kvGet('projects')) || [];
   S.queue = (await kvGet('queue')) || [];
   S.changes = (await kvGet('changes')) || []; S.marks = (await kvGet('marks')) || {};
