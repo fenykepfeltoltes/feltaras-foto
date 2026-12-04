@@ -115,4 +115,5 @@ dialog label input,dialog label textarea{margin-top:4px}
 #busy div{background:var(--card);padding:20px 28px;border-radius:12px;font-weight:700;font-size:var(--fs-big)}
 #toast{position:fixed;left:50%;bottom:calc(var(--tabbar-h) + 16px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#111;color:#fff;padding:12px 18px;border-radius:24px;font-size:var(--fs-small);font-weight:600;opacity:0;transition:opacity .3s;pointer-events:none;z-index:40;max-width:90vw;text-align:center}
 #toast.on{opacity:1}
+.updbar{position:fixed;left:8px;right:8px;bottom:calc(var(--tabbar-h) + 8px + env(safe-area-inset-bottom));z-index:45;background:#0b57d0;color:#fff;border:0;border-radius:12px;padding:14px 16px;font:inherit;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.3)}
 [hidden]{display:none!important}

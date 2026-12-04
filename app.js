@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.2';
+const VERSION = '0.4.3';
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
 // ================= IndexedDB =================
@@ -1101,7 +1101,21 @@ async function init() {
   S.lastSync = (await kvGet('lastSync')) || 0;
   await migrateV03();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    const sw = navigator.serviceWorker, hadCtrl = !!sw.controller;
+    sw.register('sw.js').then(reg => {
+      // a háttérből visszatérő app is nézze meg, van-e új verzió (a telefon sokszor nem indítja újra az appot)
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+    }).catch(() => {});
+    // új verzió vette át az irányítást: újraindítás felajánlása (nem automatikus, hogy fotózás közben ne zavarjon)
+    if (hadCtrl) sw.addEventListener('controllerchange', () => {
+      if ($('#updBar')) return;
+      const b = document.createElement('button');
+      b.id = 'updBar'; b.className = 'updbar'; b.textContent = '⟳ Új verzió érhető el – koppints az újraindításhoz';
+      b.onclick = () => location.reload();
+      document.body.appendChild(b);
+    });
+  }
   bind(); setNet(); Compass.start();
   history.replaceState(route, '');
   await render();
