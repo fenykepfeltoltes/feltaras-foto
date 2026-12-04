@@ -1,6 +1,6 @@
 // Offline gyorsítótár. Ha van net, az app fájljai mindig a hálózatról jönnek (így egy új verzió az első
 // megnyitáskor él); ha nincs net vagy 3 s alatt nem jön válasz, a telefonon tárolt példány indul.
-const CACHE = 'feltaras-foto-v9';
+const CACHE = 'feltaras-foto-v10';
 const ASSETS = ['./', './index.html', './app.js', './style.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

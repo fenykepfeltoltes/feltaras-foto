@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.5';
+const VERSION = '0.4.6';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -407,35 +407,50 @@ function download(blob, name) {
 async function zipPhotos(list, base) {
   if (!list.length) { toast('Nincs kép'); return; }
   busy(true, 'ZIP készítése…');
-  let zip;
+  let zip, loose, csv = makeCsv(list);
   try {
     const files = list.map(p => ({ name: `${safeName(p.point)}/${p.remoteName || p.name}`, blob: p.blob }));
-    files.push({ name: 'adatok.csv', blob: makeCsv(list) });
+    files.push({ name: 'adatok.csv', blob: csv });
     zip = new File([await makeZip(files)], `${safeName(base)}_${fmtDate(new Date(), '')}.zip`, { type: 'application/zip' });
+    // Androidra: a Chrome ZIP-et nem oszt meg, képet és CSV-t igen – ezért a képek külön fájlokként is mehetnek.
+    loose = list.map(p => new File([p.blob], p.remoteName || p.name, { type: 'image/jpeg' }))
+      .concat(new File([csv], `${safeName(base)}_adatok.csv`, { type: 'text/csv' }));
   } finally { busy(false); }
-  zipOffer(zip, list.length);
+  zipOffer(zip, loose, list.length);
 }
 /** A kész ZIP felkínálása. A megosztást a böngésző csak friss gombnyomásra engedi, a ZIP készítése után ez
- *  már lejárt – ezért egy ablak jön fel a Megosztás / Mentés gombokkal. iPhone-on a Megosztás lapról a ZIP
- *  e-mailhez csatolható; az androidos Chrome ZIP-et nem enged megosztani: ott a Letöltésekbe ment. */
+ *  már lejárt – ezért egy ablak jön fel a gombokkal.
+ *  iPhone: a ZIP megosztható (Mail csatolmány). Android (Chrome): a canShare igent mond a ZIP-re, de a share
+ *  „Permission denied”-del elutasítja (v0.4.5 telefonos próba) – ott a képek + CSV mennek külön csatolmányként,
+ *  a ZIP pedig a Letöltésekbe menthető. */
 const ZIP_MAIL_MB = 20; // e fölött az e-mail jellemzően nem megy át
-function zipOffer(file, n) {
-  const can = !!navigator.canShare?.({ files: [file] }), big = file.size > ZIP_MAIL_MB * 1048576;
+function zipOffer(file, loose, n) {
+  const canZip = isIOS && !!navigator.canShare?.({ files: [file] });
+  const canLoose = !canZip && !!navigator.canShare?.({ files: loose });
+  const big = file.size > ZIP_MAIL_MB * 1048576;
   let d = $('#dlgZip');
   if (!d) { d = document.createElement('dialog'); d.id = 'dlgZip'; document.body.appendChild(d); }
   d.innerHTML = `<h2>A ZIP elkészült</h2>
     <p><b>${esc(file.name)}</b><br>${n} kép + adatok.csv · ${fmtMB(file.size)}</p>
     ${big ? `<p class="msg warn">⚠ ${ZIP_MAIL_MB} MB fölött van – e-mailben valószínűleg nem megy át. Jobb, ha a képek feltöltődnek az irodai tárhelyre.</p>` : ''}
-    ${can ? '<button class="btn" data-z="share">📤 Megosztás (e-mail, …)</button>' : ''}
-    <button class="btn${can ? ' secondary' : ''}" data-z="dl">⬇ Mentés a Letöltések mappába</button>
-    ${can ? '' : '<p class="hint">Ezen a telefonon a böngésző ZIP-et nem tud közvetlenül megosztani. Mentés után a levelezőben: <b>Csatolás → Fájlok → Letöltések</b> → a ZIP fájl.</p>'}
+    ${canZip ? '<button class="btn" data-z="share">📤 ZIP megosztása (e-mail, …)</button>' : ''}
+    ${canLoose ? `<button class="btn" data-z="loose">📤 Küldés e-mailben (${n} kép + CSV, külön csatolmányként)</button>` : ''}
+    <button class="btn${canZip || canLoose ? ' secondary' : ''}" data-z="dl">⬇ ZIP mentése a Letöltések mappába</button>
+    ${canZip ? '' : '<p class="hint">A ZIP-et a böngésző nem tudja közvetlenül megosztani. Mentés után a levelezőben: <b>Csatolás → Fájlok → Letöltések</b> → a ZIP fájl.</p>'}
     <button class="btn secondary" data-z="close">Bezárás</button>`;
+  const share = async files => {
+    try { await navigator.share({ files }); d.close(); }
+    catch (err) {
+      if (err.name === 'AbortError') return;
+      toast(err.name === 'NotAllowedError' ? 'A telefon ezt nem engedi megosztani – mentsd a ZIP-et a Letöltésekbe, és onnan csatold.'
+        : 'A megosztás nem sikerült: ' + err.message, 6000);
+    }
+  };
   d.onclick = async e => {
     const z = e.target.closest('[data-z]')?.dataset.z;
-    if (z === 'share') {
-      try { await navigator.share({ files: [file], title: file.name }); d.close(); }
-      catch (err) { if (err.name !== 'AbortError') toast('A megosztás nem sikerült: ' + err.message, 5000); }
-    } else if (z === 'dl') { download(file, file.name); toast('A ZIP a Letöltések mappába került', 4000); d.close(); }
+    if (z === 'share') await share([file]);
+    else if (z === 'loose') await share(loose);
+    else if (z === 'dl') { download(file, file.name); toast('A ZIP a Letöltések mappába került', 4000); d.close(); }
     else if (z === 'close') d.close();
   };
   d.showModal();
@@ -925,7 +940,7 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
     <h2>Képek küldése e-mailben (ZIP)</h2>
     <p>Feltöltés menü → a projektnél <b>ZIP – küldés e-mailben / mentés</b>. A projekt összes képe és az adatok.csv egy
       ZIP fájlba kerül. iPhone-on a <b>📤 Megosztás</b> gombbal rögtön a Mail (vagy más app) nyílik a csatolt fájllal.
-      Androidon a ZIP a <b>Letöltések</b> mappába kerül; onnan a levelezőben: Csatolás → Fájlok → Letöltések.
+      Androidon a <b>📤 Küldés e-mailben</b> gomb a képeket és a CSV-t külön csatolmányként adja a levelezőnek (ZIP-et az Android böngésző nem oszt meg); a ZIP a <b>Letöltések</b> mappába menthető, onnan a levelezőben: Csatolás → Fájlok → Letöltések.
       20 MB fölött az e-mail általában nem megy át – ilyenkor inkább a feltöltést használd.</p>
     <h2>Új feltárás a terepen</h2>
     <p>A projekt listája alján: <b>＋ Új feltárás felvétele</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
@@ -1088,13 +1103,14 @@ async function importFile(file) {
 }
 
 async function saveNewPoint() {
-  const p = curProject(), id = $('#newId').value.trim();
-  if (!p || !id) return;
+  const p = curProject(), id = $('#newId').value.trim(), type = $('#newType').value.trim();
+  if (!p) return;
+  if (!id || !type) { alert(!id ? 'A jel kitöltése kötelező.' : 'A típus kitöltése kötelező (pl. fúrás, CPT, szonda).'); ($('#' + (!id ? 'newId' : 'newType'))).focus(); return; }
   if (p.points.some(x => x.id.toLowerCase() === id.toLowerCase())) { alert(`A(z) ${id} jel már szerepel a listában.`); return; }
   const fix = $('#newUseGps').checked ? freshFix() : null;
   if ($('#newUseGps').checked && !fix && !confirm('Még nincs GPS-hely. Felveszed a pontot hely nélkül?')) return;
   const e = fix ? EOV(fix.lat, fix.lon) : null;
-  const pt = { id, type: $('#newType').value.trim(), y: e ? Math.round(e.y * 100) / 100 : null, x: e ? Math.round(e.x * 100) / 100 : null,
+  const pt = { id, type, y: e ? Math.round(e.y * 100) / 100 : null, x: e ? Math.round(e.x * 100) / 100 : null,
     depth: null, note: $('#newNote').value.trim(), field: true, local: true };
   p.points.push(pt);
   await enqueue(p, id, 'newpoint', null, { type: pt.type, y: pt.y, x: pt.x, note: pt.note });
@@ -1128,7 +1144,9 @@ function bind() {
   $('#inCam').onchange = e => { const f = [...e.target.files], h = shot && Date.now() - shot.t < 600000 ? shot.h : null; e.target.value = ''; addPhotos(f, h); };
   $('#inGallery').onchange = e => { const f = [...e.target.files]; e.target.value = ''; addPhotos(f, null); };
   $('#inList').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importFile(f); };
-  $('#btnNewOk').onclick = e => { e.preventDefault(); saveNewPoint(); };
+  // v0.4.6: a típus kézzel írandó és kötelező (a legördülő lista Androidon nem volt választható); a kötelező
+  // mezőket a böngésző jelzi (a preventDefault miatt a reportValidity-t külön kell hívni).
+  $('#btnNewOk').onclick = e => { e.preventDefault(); if ($('#frmNew').reportValidity()) saveNewPoint(); };
   $('#dlgNew').addEventListener('close', () => { if (route.s !== 'point') stopGps(); if (dirty) refresh(); });
   window.addEventListener('online', () => { setNet(); sync(); });
   window.addEventListener('offline', () => { setNet(); refresh(); });

@@ -35,8 +35,7 @@
     <h2>Új feltárás felvétele</h2>
     <p class="hint">A pont a csapatod listájához kerül, és az iroda is látja (Terepi pontok).</p>
     <label>Jel (kötelező)<input id="newId" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
-    <label>Típus<input id="newType" type="text" list="typeList" autocomplete="off"></label>
-    <datalist id="typeList"><option value="fúrás"><option value="CPT"><option value="szonda"><option value="kutatóárok"><option value="talajvízkút"><option value="egyéb"></datalist>
+    <label>Típus (kötelező, pl. fúrás, CPT, szonda)<input id="newType" type="text" autocomplete="off" required></label>
     <label class="row"><input id="newUseGps" type="checkbox" checked> A jelenlegi GPS-hely legyen a pont helye</label>
     <p id="newGps" class="gps"></p>
     <label>Megjegyzés<textarea id="newNote" rows="2"></textarea></label>
