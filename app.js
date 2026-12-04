@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
 // ================= IndexedDB =================
@@ -436,7 +436,7 @@ const S = {
   projects: [],   // { name, tervszam, munka, source: 'server'|'manual', closed, team, error, points:[...], status:{jel:{...}} }
   queue: [],      // szerverre váró jelölések: { qid, project, tervszam, munka, point, kind: 'done'|'note'|'newpoint', value, data, at }
   me: null,       // { name, team }
-  lastSync: 0, syncErr: '', progress: null, filter: 'all', search: '',
+  lastSync: 0, lastFetch: 0, syncErr: '', progress: null, filter: 'all', search: '',
 };
 const findProject = name => S.projects.find(p => p.name === name);
 const saveProjects = () => kvSet('projects', S.projects);
@@ -506,8 +506,11 @@ async function doSync({ upload = S.settings.autoUpload, only = null, manual = fa
   try {
     await flushQueue();
     if (upload) up = await uploadPending(only);
-    await sendFinish();
-    await fetchProjects();
+    // A CSV-t és a Haladás lapot a szerver 5 percenként magától írja; a Frissítés gomb azonnal kiíratja.
+    if (manual) await postJson({ action: 'finish' });
+    // Fotózás közben (ebben a körben új kép ment fel) a projektlistát legfeljebb 5 percenként kérjük le.
+    const busyShooting = !manual && up && up.done > 0;
+    if (!busyShooting || Date.now() - S.lastFetch > 5 * 60e3) { await fetchProjects(); S.lastFetch = Date.now(); }
     S.lastSync = Date.now(); S.syncErr = up && up.failed ? `${up.failed} kép feltöltése nem sikerült: ${up.lastErr}` : '';
     kvSet('lastSync', S.lastSync);
     if (manual) toast(up && up.done ? `${up.done} kép feltöltve ✓` : 'Frissítve ✓');
@@ -518,25 +521,10 @@ async function doSync({ upload = S.settings.autoUpload, only = null, manual = fa
     S.progress = null; setNet(); refresh();
   }
 }
-/** A "kész" jelzés: a szerver a csomag végén egyszer írja újra a CSV-t és a Haladás lapot.
- *  Telefonon tárolva, így megszakadt feltöltés után a következő szinkron pótolja. */
-async function markFinish(project, uploaded = 0) {
-  const f = (await kvGet('finish')) || { projects: [], uploaded: 0 };
-  if (!f.projects.includes(project)) f.projects.push(project);
-  f.uploaded += uploaded;
-  await kvSet('finish', f);
-}
-async function sendFinish() {
-  const f = await kvGet('finish');
-  if (!f || !f.projects.length) return;
-  await postJson({ action: 'finish', projects: f.projects, uploaded: f.uploaded });
-  await kvSet('finish', { projects: [], uploaded: 0 });
-}
 async function flushQueue() {
   if (!S.queue.length) return;
   const batch = S.queue.slice();
   await postJson({ action: 'update', changes: batch, fast: true });
-  for (const p of new Set(batch.map(q => q.project))) await markFinish(p);
   const sent = new Set(batch.map(q => q.qid));
   S.queue = S.queue.filter(q => !sent.has(q.qid));
   await saveQueue();
@@ -554,9 +542,7 @@ async function uploadPending(only) {
         point: p.point, name: p.name, uuid: p.uuid, data: await blobToB64(p.blob),
         meta: { time: p.time, lat: p.lat, lon: p.lon, acc: p.acc, eovY: p.eovY, eovX: p.eovX, heading: p.heading,
           type: pt.type || '', py: pt.y ?? null, px: pt.x ?? null, depth: pt.depth ?? null, listNote: pt.note || '' } });
-      await photoPatch(p.id, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' }); done++;
-      await markFinish(p.project, j.duplicate ? 0 : 1);
-    } catch (e) {
+      await photoPatch(p.id, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' }); done++;    } catch (e) {
       if (e.net || e.auth) throw e; // értelmetlen folytatni
       await photoPatch(p.id, { err: e.message }); failed++; lastErr = e.message;
     }
