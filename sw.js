@@ -1,5 +1,5 @@
 // Offline gyorsítótár: az app fájljai a telefonon maradnak, frissítés a háttérben (következő megnyitáskor él).
-const CACHE = 'feltaras-foto-v2';
+const CACHE = 'feltaras-foto-v3';
 const ASSETS = ['./', './index.html', './app.js', './style.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

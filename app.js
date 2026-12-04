@@ -486,7 +486,7 @@ function bind() {
   $('#btnPing').onclick = async () => {
     const saved = { ...settings };
     settings.code = $('#setCode').value.trim(); settings.uploadUrl = $('#setUrl').value.trim();
-    try { await postJson({ action: 'ping', code: settings.code }); alert('A kapcsolat rendben, a kód helyes ✓'); }
+    try { const j = await postJson({ action: 'ping', code: settings.code }); alert(`A kapcsolat rendben, a kód helyes ✓${j.name ? '\nFeltöltő: ' + j.name : ''}`); }
     catch (e) { alert('Sikertelen: ' + e.message); }
     finally { settings = saved; }
   };
