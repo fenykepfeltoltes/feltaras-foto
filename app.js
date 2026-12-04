@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.6';
+const VERSION = '0.4.7';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -475,12 +475,15 @@ async function saveToGallery(list) {
 
 // ================= Állapot =================
 const S = {
-  settings: { maxPx: 2048, targetKB: 500, watermark: true, autoUpload: true, code: '', uploadUrl: '' },
+  settings: { maxPx: 2048, targetKB: 500, watermark: true, autoUpload: true, code: '', uploadUrl: '', sort: 'id' },
   projects: [],   // { name, tervszam, munka, source: 'server'|'manual', closed, team, error, points:[...], status:{jel:{...}} }
   queue: [],      // szerverre váró jelölések: { qid, project, tervszam, munka, point, kind: 'done'|'note'|'newpoint', value, data, at }
   me: null,       // { name, team }
   lastSync: 0, lastFetch: 0, syncErr: '', progress: null, filter: 'all', search: '',
+  changes: [],    // v0.4.7: lista-változások (értesítő sáv): { at, project, isNew, n, added:[], removed:[], moved:[], changed:[], seen }
+  marks: {},      // v0.4.7: ÚJ / ÚJ HELY / MÓDOSULT jelölés a pontokon: { 'projekt|jel': { k: 'new'|'moved'|'mod', at } }
 };
+const MARK_DAYS = 3; // ennyi napig látszik a pontokon az ÚJ / MÓDOSULT jelölés
 const findProject = name => S.projects.find(p => p.name === name);
 const saveProjects = () => kvSet('projects', S.projects);
 const saveQueue = () => kvSet('queue', S.queue);
@@ -607,10 +610,13 @@ async function fetchProjects() {
 async function mergeProjects(list) {
   const counts = await photoCounts(), seen = new Set();
   const unsentOf = (proj, id) => counts[pk(proj, id)]?.unsent || 0;
+  // Első belépéskor (még nincs szerveres projekt a telefonon) nincs értesítés – minden „új” lenne.
+  const notify = S.projects.some(p => p.source === 'server'), found = [];
   for (const sp of list) {
     seen.add(sp.name);
     let lp = findProject(sp.name);
     if (sp.closed) { if (lp) lp.closed = true; continue; }
+    if (notify) { const ch = listDiff(lp, sp); if (ch) found.push(ch); }
     if (!lp) { lp = { name: sp.name, points: [], status: {} }; S.projects.push(lp); }
     Object.assign(lp, { source: 'server', closed: false, tervszam: sp.tervszam, munka: sp.munka, team: sp.team, error: sp.error || '' });
     const ids = new Set(sp.points.map(p => p.id));
@@ -629,6 +635,54 @@ async function mergeProjects(list) {
     if (!waiting) { await dropPhotos(lp.name); S.projects = S.projects.filter(x => x !== lp); }
   }
   await saveProjects();
+  await noteChanges(found);
+}
+/** Mi változott egy projekt listájában az előző letöltéshez képest (új projekt / új, törölt, áthelyezett, módosult pont). */
+function listDiff(lp, sp) {
+  if (!lp) return { project: sp.name, isNew: true, n: sp.points.length, added: [], removed: [], moved: [], changed: [] };
+  if (lp.source !== 'server') return null;
+  const old = new Map(lp.points.filter(p => !p.local && !p.removed).map(p => [p.id, p]));
+  const mine = new Set(lp.points.filter(p => p.local).map(p => p.id)); // a saját terepi pontom visszajön a szerverről – nem új
+  const ch = { project: sp.name, isNew: false, added: [], removed: [], moved: [], changed: [] };
+  const far = (a, b) => (a == null) !== (b == null) || (a != null && Math.abs(a - b) > 0.05);
+  for (const np of sp.points) {
+    const o = old.get(np.id);
+    if (!o) { if (!mine.has(np.id)) ch.added.push(np.id); continue; }
+    old.delete(np.id);
+    if (far(o.y, np.y) || far(o.x, np.x)) ch.moved.push(np.id);
+    else if ((o.type || '') !== (np.type || '') || (o.depth ?? null) !== (np.depth ?? null) || (o.note || '') !== (np.note || '')) ch.changed.push(np.id);
+  }
+  ch.removed = [...old.keys()];
+  return ch.added.length || ch.removed.length || ch.moved.length || ch.changed.length ? ch : null;
+}
+async function noteChanges(found) {
+  const now = Date.now(), old = now - 7 * 864e5;
+  S.changes = S.changes.filter(c => c.at > old || !c.seen);
+  for (const k in S.marks) if (now - S.marks[k].at > MARK_DAYS * 864e5) delete S.marks[k];
+  for (const c of found) {
+    S.changes.push({ ...c, at: now, seen: false });
+    c.added.forEach(id => { S.marks[c.project + '|' + id] = { k: 'new', at: now }; });
+    c.moved.forEach(id => { S.marks[c.project + '|' + id] = { k: 'moved', at: now }; });
+    c.changed.forEach(id => { S.marks[c.project + '|' + id] = { k: 'mod', at: now }; });
+  }
+  await kvSet('changes', S.changes); await kvSet('marks', S.marks);
+  if (found.length) toast('🔔 Változás a feltáráslistákban – részletek a Projektek oldalon', 4500);
+}
+const markOf = (proj, id) => { const m = S.marks[proj + '|' + id]; return m && Date.now() - m.at < MARK_DAYS * 864e5 ? m.k : ''; };
+const unseenChanges = () => S.changes.filter(c => !c.seen);
+/** Az értesítő sáv a Projektek oldal tetején: projektenként mi változott. */
+function changesBox() {
+  const list = unseenChanges();
+  if (!list.length) return '';
+  const ids = a => a.slice(0, 5).map(esc).join(', ') + (a.length > 5 ? ` és még ${a.length - 5}` : '');
+  const lines = list.map(c => {
+    if (c.isNew) return `<li><b>Új projekt:</b> ${esc(c.project)} (${c.n} pont)</li>`;
+    const parts = [c.added.length && `${c.added.length} új pont (${ids(c.added)})`, c.removed.length && `${c.removed.length} pont törölve (${ids(c.removed)})`,
+      c.moved.length && `új koordináta: ${ids(c.moved)}`, c.changed.length && `módosult adat: ${ids(c.changed)}`].filter(Boolean);
+    return `<li><b>${esc(c.project)}:</b> ${parts.join('; ')}</li>`;
+  });
+  return `<div class="msg info changes"><p>🔔 Változás a feltáráslistákban</p><ul>${lines.join('')}</ul>
+    <button class="btn small secondary" data-act="changes-seen">Rendben, láttam</button></div>`;
 }
 async function dropPhotos(proj, point) {
   const list = point ? await photosOf(proj, point) : await photosOfProject(proj);
@@ -657,7 +711,7 @@ const ICON = {
 
 // ================= Menü (konfigurációs lista – itt rendezhető át vagy bővíthető) =================
 const MENU = [
-  { id: 'projects', label: 'Projektek', icon: ICON.projects, screens: ['projects', 'project', 'point'] },
+  { id: 'projects', label: 'Projektek', icon: ICON.projects, screens: ['projects', 'project', 'point'], badge: () => unseenChanges().length },
   { id: 'upload', label: 'Feltöltés', icon: ICON.upload, screens: ['upload'], badge: c => c.unsentTotal },
   { id: 'help', label: 'Súgó', icon: ICON.help, screens: ['help', 'settings'] },
 ];
@@ -667,6 +721,16 @@ let route = { s: 'projects' }, renderSeq = 0, dirty = false, urls = [];
 function go(r, push = true) {
   if (push) history.pushState(r, ''); else history.replaceState(r, '');
   route = r; dirty = false; render().then(() => window.scrollTo(0, 0));
+}
+/** GPS kell: a feltárás képernyőn, és a projektlistán, ha távolság szerint rendez. */
+const needGps = () => route.s === 'point' || (route.s === 'project' && nearSort());
+/** Távolság szerinti rendezésnél a lista 3 mp-enként frissül (csak ha változott, és nem épp koppintás közben). */
+let lastTouch = 0, plistHtml = '';
+async function plistUpdate() {
+  const p = curProject(), ul = $('#plist');
+  if (!p || !ul || Date.now() - lastTouch < 1500) return;
+  const html = pointRows(p, await photoCounts());
+  if (html !== plistHtml && $('#plist') === ul) { plistHtml = html; ul.innerHTML = html; }
 }
 /** Háttérfrissítés: ha a felhasználó éppen gépel, a képernyő csak utána frissül. */
 function refresh() {
@@ -684,12 +748,12 @@ async function render() {
   urls.forEach(u => URL.revokeObjectURL(u)); urls = [];
   $('#title').textContent = scr.title; $('#sub').textContent = scr.sub || '';
   $('#btnBack').hidden = !scr.back;
-  $('#view').innerHTML = scr.html;
+  $('#view').innerHTML = scr.html; plistHtml = '';
   $('#tabbar').innerHTML = MENU.map(m => {
     const b = m.badge ? m.badge(counts) : 0;
     return `<button data-tab="${m.id}" class="${m.screens.includes(route.s) ? 'on' : ''}">${m.icon}<span>${esc(m.label)}</span>${b ? `<b class="bdg">${b}</b>` : ''}</button>`;
   }).join('');
-  if (route.s === 'point') startGps(); else stopGps();
+  if (needGps()) startGps(); else stopGps();
   if (scr.after) await scr.after();
   showProgress(); liveUpdate();
 }
@@ -709,8 +773,9 @@ SCREENS.projects = (r, counts) => {
     <button class="btn secondary" data-act="import">Lista betöltése kézzel</button>
     ${S.projects.length ? projectCards(counts) : ''}` };
   const me = S.me;
-  return { title: 'Projektek', sub: me ? `${me.name}${me.team ? ' · csapat: ' + me.team : ''}` : '', html: `
+  return { title: 'Projektek', sub: me ? me.name : '', html: `
     ${me?.warning ? `<p class="msg bad">${esc(me.warning)}</p>` : ''}
+    ${changesBox()}
     ${syncLine()}
     ${S.projects.length ? projectCards(counts) : `<div class="card empty"><p><b>Nincs projekted.</b></p><p class="hint">Az iroda a Projektek lapon osztja ki a listákat a csapatodnak. Ha nincs internet, a listát kézzel is betöltheted.</p></div>`}
     <button class="btn secondary" data-act="import">Lista betöltése kézzel (CSV / Excel)</button>` };
@@ -720,6 +785,19 @@ function syncLine() {
   return `<div class="syncline"><span>${navigator.onLine ? '' : '<b>Nincs internet</b> · '}${t}${S.queue.length ? ` · ${S.queue.length} jelölés vár` : ''}</span>
     <button class="btn small secondary" data-act="sync">↻ Frissítés</button></div>
     ${S.syncErr ? `<p class="msg warn">${esc(S.syncErr)}</p>` : ''}`;
+}
+/** v0.4.7: a projekt gombján a még nem kész pontok típusonként (leggyakoribb elöl); a kész pontok kiesnek,
+ *  a teljesen kész típus eltűnik. A „fúrás” és „Fúrás” egy típus; a listából törölt pont nem számít. */
+function typeSummary(p) {
+  const by = {};
+  for (const pt of p.points) {
+    if (pt.removed || pstat(p, pt.id).done) continue;
+    const t = String(pt.type || '').trim(), k = t.toLowerCase() || '—';
+    (by[k] || (by[k] = { name: t ? t[0].toUpperCase() + t.slice(1) : '', n: 0 })).n++;
+  }
+  const list = Object.values(by).sort((a, b) => !a.name - !b.name || b.n - a.n || a.name.localeCompare(b.name, 'hu'));
+  if (!list.length) return p.points.length ? '<span class="ok">✓ Minden pont kész</span>' : 'nincs pont a listában';
+  return list.map(x => x.name ? `<b>${esc(x.name)}</b> ${x.n}` : `típus nélkül ${x.n}`).join(' · ');
 }
 function projectCards(counts) {
   const list = [...S.projects].sort((a, b) => (a.closed - b.closed) || a.name.localeCompare(b.name, 'hu', { numeric: true }));
@@ -734,10 +812,10 @@ function projectCards(counts) {
     const total = p.points.length, pct = total ? Math.round(done / total * 100) : 0;
     return `<li><button class="pcard" data-act="open-project" data-p="${esc(p.name)}">
       <span class="pname">${esc(p.name)}</span>
-      <span class="pmeta">${p.source === 'manual' ? 'kézzel betöltött lista' : esc(p.team || '')}</span>
+      <span class="pmeta">${typeSummary(p)}</span>
       <span class="pbar"><i style="width:${pct}%"></i></span>
       <span class="pnums"><b>${done} / ${total}</b> kész · ${shot} lefotózva</span>
-      <span class="chips">${waiting ? `<em class="chip warn">⇪ ${waiting} kép vár</em>` : ''}${p.closed ? '<em class="chip bad">LEZÁRT – a feltöltés után eltűnik</em>' : ''}${p.error ? `<em class="chip bad">${esc(p.error)}</em>` : ''}</span>
+      <span class="chips">${unseenChanges().some(c => c.project === p.name) ? '<em class="chip new">🔔 változott</em>' : ''}${waiting ? `<em class="chip warn">⇪ ${waiting} kép vár</em>` : ''}${p.closed ? '<em class="chip bad">LEZÁRT – a feltöltés után eltűnik</em>' : ''}${p.error ? `<em class="chip bad">${esc(p.error)}</em>` : ''}</span>
     </button></li>`;
   }).join('')}</ul>`;
 }
@@ -746,13 +824,16 @@ SCREENS.project = (r, counts) => {
   const p = findProject(r.p);
   if (!p) return SCREENS.projects(r, counts);
   const f = S.filter;
-  return { title: p.name, sub: p.source === 'manual' ? 'kézzel betöltött lista' : (p.team || ''), back: true, html: `
+  return { title: p.name, sub: p.source === 'manual' ? 'kézzel betöltött lista' : '', back: true, html: `
     ${p.closed ? '<p class="msg bad">A projektet az iroda lezárta. A még fel nem töltött képeket töltsd fel; utána eltűnik a telefonról.</p>' : ''}
     ${p.error ? `<p class="msg bad">${esc(p.error)}</p>` : ''}
-    <input id="search" type="search" placeholder="Keresés jelre, típusra…" value="${esc(S.search)}" autocomplete="off" data-input="search">
+    <div class="searchrow">
+      <input id="search" type="search" placeholder="Keresés jelre, típusra…" value="${esc(S.search)}" autocomplete="off" data-input="search">
+      ${p.closed ? '' : '<button class="btn small" data-act="new-point" aria-label="Új feltárás felvétele">＋ Új</button>'}
+    </div>
     <div class="seg">${[['all', 'Mind'], ['todo', 'Hátravan'], ['done', 'Kész']].map(([k, l]) => `<button data-act="filter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="seg">${[['id', 'Jel szerint'], ['near', '📍 Legközelebb']].map(([k, l]) => `<button data-act="sort" data-o="${k}" class="${S.settings.sort === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <ul id="plist" class="plist">${pointRows(p, counts)}</ul>
-    ${p.closed ? '' : '<button class="btn secondary" data-act="new-point">＋ Új feltárás felvétele</button>'}
     <div id="galBtn"></div>
     ${p.source === 'manual' ? '<button class="btn danger" data-act="remove-project">Projekt eltávolítása a telefonról</button>' : ''}`,
     after: async () => {
@@ -771,19 +852,26 @@ function galleryButton(list, what) {
     ? `<button class="btn secondary" data-act="gallery-save">🖼 Mentés a telefon galériájába (${news} új kép)</button>`
     : `<button class="btn small secondary" data-act="gallery-save" data-all="1">🖼 ${what} képei a galériában ✓ – újra mentés</button>`;
 }
+/** Távolság szerinti rendezésnél (v0.4.7) a saját GPS-helytől mért távolság és égtáj; koordináta nélküli pont a végére. */
+const nearSort = () => S.settings.sort === 'near';
 function pointRows(p, counts) {
   const q = S.search.trim().toLowerCase(), me = S.me?.name;
+  const fix = nearSort() ? freshFix() : null, here = fix && EOV(fix.lat, fix.lon);
+  const byId = (a, b) => a.pt.id.localeCompare(b.pt.id, 'hu', { numeric: true });
   const rows = p.points.filter(pt => !q || pt.id.toLowerCase().includes(q) || (pt.type || '').toLowerCase().includes(q) || (pt.note || '').toLowerCase().includes(q))
-    .map(pt => ({ pt, s: pstat(p, pt.id), c: counts[pk(p.name, pt.id)] || { n: 0, unsent: 0 } }))
+    .map(pt => ({ pt, s: pstat(p, pt.id), c: counts[pk(p.name, pt.id)] || { n: 0, unsent: 0 },
+      d: here && pt.y != null && pt.x != null ? Math.hypot(pt.y - here.y, pt.x - here.x) : null,
+      b: here && pt.y != null && pt.x != null ? (Math.atan2(pt.y - here.y, pt.x - here.x) * 180 / Math.PI + 360) % 360 : null }))
     .filter(x => S.filter === 'all' || (S.filter === 'done') === !!x.s.done)
-    .sort((a, b) => a.pt.id.localeCompare(b.pt.id, 'hu', { numeric: true }));
-  if (!rows.length) return `<li class="hint">Nincs ilyen feltárás.</li>`;
-  return rows.map(({ pt, s, c }) => {
+    .sort(here ? (a, b) => (a.d == null) - (b.d == null) || (a.d ?? 0) - (b.d ?? 0) || byId(a, b) : byId);
+  const head = nearSort() && !here ? `<li class="hint">${gpsErr && !fix ? 'GPS: ' + esc(gpsErr) : 'GPS-hely keresése… addig jel szerinti a sorrend.'}</li>` : '';
+  if (!rows.length) return head + `<li class="hint">Nincs ilyen feltárás.</li>`;
+  return head + rows.map(({ pt, s, c, d, b }) => {
     const info = [pt.type, pt.depth != null ? `${String(pt.depth).replace('.', ',')} m` : '', pt.field ? 'terepi pont' : '', pt.removed ? 'törölve a listából' : ''].filter(Boolean).join(' · ');
     const other = s.lastBy && s.lastBy !== me ? `${esc(s.lastBy)}: ${s.photos} kép · ${fmtWhen(s.lastAt)}` : s.photos ? `${s.photos} kép a szerveren` : '';
     return `<li><button class="prow ${s.done ? 'isdone' : ''}" data-act="open-point" data-id="${esc(pt.id)}">
       <span class="pl"><b class="jel">${esc(pt.id)}</b>${info ? `<small>${esc(info)}</small>` : ''}${pt.note ? `<small>${esc(pt.note)}</small>` : ''}${s.note ? `<small class="team">📝 ${esc(s.note)}</small>` : ''}${other ? `<small class="team">${other}</small>` : ''}</span>
-      <span class="pr">${s.done ? '<em class="chip ok">✓ KÉSZ</em>' : ''}${c.n ? `<em class="chip">📷 ${c.n}</em>` : ''}${c.unsent ? `<em class="chip warn">⇪ ${c.unsent}</em>` : ''}</span>
+      <span class="pr">${(m => m ? `<em class="chip new">${{ new: 'ÚJ', moved: 'ÚJ HELY', mod: 'MÓDOSULT' }[m]}</em>` : '')(markOf(p.name, pt.id))}${d != null ? `<em class="chip dist">${d < Math.max(3, fix.acc) ? 'itt vagy' : `${fmtDist(d)} ${compass8(b)}`}</em>` : ''}${s.done ? '<em class="chip ok">✓ KÉSZ</em>' : ''}${c.n ? `<em class="chip">📷 ${c.n}</em>` : ''}${c.unsent ? `<em class="chip warn">⇪ ${c.unsent}</em>` : ''}</span>
     </button></li>`;
   }).join('');
 }
@@ -794,7 +882,12 @@ SCREENS.point = (r, counts) => {
   const s = pstat(p, pt.id), me = S.me?.name;
   const info = [pt.type, pt.depth != null ? `tervezett mélység ${String(pt.depth).replace('.', ',')} m` : ''].filter(Boolean).join(' · ');
   const team = s.photos ? `A szerveren <b>${s.photos} kép</b>${s.lastBy ? ` · utoljára ${esc(s.lastBy === me ? 'te' : s.lastBy)}, ${fmtWhen(s.lastAt)}` : ''}` : 'A szerveren még nincs kép erről a pontról.';
+  const mk = markOf(p.name, pt.id);
   return { title: pt.id, sub: p.name, back: true, html: `
+    ${mk === 'moved' ? '<p class="msg info">🔔 Az iroda módosította ennek a pontnak a koordinátáját (a nyíl már az új helyre mutat).</p>'
+      : mk === 'mod' ? '<p class="msg info">🔔 Az iroda módosította ennek a pontnak az adatait (típus, mélység vagy megjegyzés).</p>'
+      : mk === 'new' ? '<p class="msg info">🔔 Új pont a listában.</p>' : ''}
+    ${pt.removed ? '<p class="msg warn">Ezt a pontot az iroda törölte a listából. A még fel nem töltött képei feltöltés után eltűnnek a telefonról.</p>' : ''}
     <div class="card info">
       ${info ? `<p class="big">${esc(info)}</p>` : ''}
       ${pt.note ? `<p>${esc(pt.note)}</p>` : ''}
@@ -856,6 +949,7 @@ function updateNav(pt, fix) {
 /** GPS és iránytű kijelzése a pont képernyőn (élőben frissül). */
 function liveUpdate() {
   const g = $('#gps'), c = $('#compass');
+  if (route.s === 'project' && nearSort() && freshFix() && !$('#plist .chip.dist')) plistUpdate(); // az első GPS-hely után azonnal
   if (route.s === 'point') updateNav(findProject(route.p)?.points.find(x => x.id === route.id), navigator.geolocation ? freshFix() : null);
   if (g && route.s === 'point') {
     const pt = findProject(route.p)?.points.find(x => x.id === route.id), fix = freshFix();
@@ -943,7 +1037,16 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
       Androidon a <b>📤 Küldés e-mailben</b> gomb a képeket és a CSV-t külön csatolmányként adja a levelezőnek (ZIP-et az Android böngésző nem oszt meg); a ZIP a <b>Letöltések</b> mappába menthető, onnan a levelezőben: Csatolás → Fájlok → Letöltések.
       20 MB fölött az e-mail általában nem megy át – ilyenkor inkább a feltöltést használd.</p>
     <h2>Új feltárás a terepen</h2>
-    <p>A projekt listája alján: <b>＋ Új feltárás felvétele</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
+    <p>A projekt listájának tetején, a kereső mellett: <b>＋ Új</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
+    <h2>Ha az iroda módosítja a listát</h2>
+    <p>Frissítéskor az app összeveti a listát az előzővel. Ha új projekt, új pont, törölt pont, új koordináta vagy
+      módosult adat érkezett, a Projektek oldal tetején <b>🔔 Változás</b> sáv jelenik meg (a Projektek menüponton
+      jelvénnyel), amíg meg nem nyomod a <b>Rendben, láttam</b> gombot. Az érintett pontokon 3 napig
+      <b>ÚJ</b> / <b>ÚJ HELY</b> / <b>MÓDOSULT</b> jelölés látszik. Az app csak megnyitva, frissítéskor értesít.</p>
+    <h2>Legközelebbi pont</h2>
+    <p>A projekt listáján a <b>📍 Legközelebb</b> gombbal a lista a saját helyedtől mért távolság szerint rendeződik:
+      a legközelebbi pont van elöl, mellette a távolság és az égtáj. A lista pár másodpercenként frissül, ahogy mozogsz.
+      A koordináta nélküli pontok a lista végén vannak. A <b>Jel szerint</b> gomb visszaállítja a sorrendet.</p>
     <h2>Iránytű</h2>
     <p><b>Nyíl a ponthoz:</b> a feltárás képernyőn a kék nyíl a tervezett pont felé mutat, mellette a távolság és az
       égtáj. Tartsd a telefont magad előtt (vízszintesen vagy függőlegesen), és fordulj arra, amerre a nyíl mutat.
@@ -994,6 +1097,8 @@ const ACT = {
   'open-project': el => { S.search = ''; S.filter = 'all'; go({ s: 'project', p: el.dataset.p }); },
   'open-point': el => go({ s: 'point', p: route.p, id: el.dataset.id }),
   'filter': el => { S.filter = el.dataset.f; render(); },
+  'changes-seen': async () => { S.changes.forEach(c => { c.seen = true; }); await kvSet('changes', S.changes); render(); },
+  'sort': async el => { S.settings.sort = el.dataset.o; await kvSet('settings', S.settings); render(); },
   'sync': () => sync({ manual: true }),
   'settings': () => go({ s: 'settings' }),
   'import': () => $('#inList').click(),
@@ -1128,7 +1233,7 @@ function bind() {
   });
   view.addEventListener('input', e => {
     if (e.target.dataset.input === 'search') {
-      S.search = e.target.value;
+      S.search = e.target.value; plistHtml = '';
       photoCounts().then(c => { const p = curProject(); if (p && $('#plist')) $('#plist').innerHTML = pointRows(p, c); });
     }
   });
@@ -1147,12 +1252,14 @@ function bind() {
   // v0.4.6: a típus kézzel írandó és kötelező (a legördülő lista Androidon nem volt választható); a kötelező
   // mezőket a böngésző jelzi (a preventDefault miatt a reportValidity-t külön kell hívni).
   $('#btnNewOk').onclick = e => { e.preventDefault(); if ($('#frmNew').reportValidity()) saveNewPoint(); };
-  $('#dlgNew').addEventListener('close', () => { if (route.s !== 'point') stopGps(); if (dirty) refresh(); });
+  $('#dlgNew').addEventListener('close', () => { if (!needGps()) stopGps(); if (dirty) refresh(); });
+  view.addEventListener('pointerdown', () => { lastTouch = Date.now(); });
   window.addEventListener('online', () => { setNet(); sync(); });
   window.addEventListener('offline', () => { setNet(); refresh(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - S.lastSync > 30000) sync(); });
   setInterval(() => { if (!document.hidden && navigator.onLine && Date.now() - S.lastSync > 120000) sync(); }, 30000);
   setInterval(() => { if (route.s === 'point' && !document.hidden) liveUpdate(); }, 250); // a nyíl folyamatos forgásához
+  setInterval(() => { if (route.s === 'project' && nearSort() && !document.hidden) plistUpdate(); }, 3000);
 }
 async function openViewer(id) {
   const p = (await photosAll()).find(x => x.id === id); if (!p) return;
@@ -1181,6 +1288,7 @@ async function init() {
   S.settings = { ...S.settings, ...((await kvGet('settings')) || {}) };
   S.projects = (await kvGet('projects')) || [];
   S.queue = (await kvGet('queue')) || [];
+  S.changes = (await kvGet('changes')) || []; S.marks = (await kvGet('marks')) || {};
   S.me = (await kvGet('me')) || null;
   S.lastSync = (await kvGet('lastSync')) || 0;
   await migrateV03();
