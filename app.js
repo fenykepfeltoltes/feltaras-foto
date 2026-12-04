@@ -7,7 +7,8 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.4';
+const VERSION = '0.4.5';
+const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
 // ================= IndexedDB =================
@@ -406,11 +407,38 @@ function download(blob, name) {
 async function zipPhotos(list, base) {
   if (!list.length) { toast('Nincs kép'); return; }
   busy(true, 'ZIP készítése…');
+  let zip;
   try {
     const files = list.map(p => ({ name: `${safeName(p.point)}/${p.remoteName || p.name}`, blob: p.blob }));
     files.push({ name: 'adatok.csv', blob: makeCsv(list) });
-    download(await makeZip(files), `${safeName(base)}_${fmtDate(new Date(), '')}.zip`);
+    zip = new File([await makeZip(files)], `${safeName(base)}_${fmtDate(new Date(), '')}.zip`, { type: 'application/zip' });
   } finally { busy(false); }
+  zipOffer(zip, list.length);
+}
+/** A kész ZIP felkínálása. A megosztást a böngésző csak friss gombnyomásra engedi, a ZIP készítése után ez
+ *  már lejárt – ezért egy ablak jön fel a Megosztás / Mentés gombokkal. iPhone-on a Megosztás lapról a ZIP
+ *  e-mailhez csatolható; az androidos Chrome ZIP-et nem enged megosztani: ott a Letöltésekbe ment. */
+const ZIP_MAIL_MB = 20; // e fölött az e-mail jellemzően nem megy át
+function zipOffer(file, n) {
+  const can = !!navigator.canShare?.({ files: [file] }), big = file.size > ZIP_MAIL_MB * 1048576;
+  let d = $('#dlgZip');
+  if (!d) { d = document.createElement('dialog'); d.id = 'dlgZip'; document.body.appendChild(d); }
+  d.innerHTML = `<h2>A ZIP elkészült</h2>
+    <p><b>${esc(file.name)}</b><br>${n} kép + adatok.csv · ${fmtMB(file.size)}</p>
+    ${big ? `<p class="msg warn">⚠ ${ZIP_MAIL_MB} MB fölött van – e-mailben valószínűleg nem megy át. Jobb, ha a képek feltöltődnek az irodai tárhelyre.</p>` : ''}
+    ${can ? '<button class="btn" data-z="share">📤 Megosztás (e-mail, …)</button>' : ''}
+    <button class="btn${can ? ' secondary' : ''}" data-z="dl">⬇ Mentés a Letöltések mappába</button>
+    ${can ? '' : '<p class="hint">Ezen a telefonon a böngésző ZIP-et nem tud közvetlenül megosztani. Mentés után a levelezőben: <b>Csatolás → Fájlok → Letöltések</b> → a ZIP fájl.</p>'}
+    <button class="btn secondary" data-z="close">Bezárás</button>`;
+  d.onclick = async e => {
+    const z = e.target.closest('[data-z]')?.dataset.z;
+    if (z === 'share') {
+      try { await navigator.share({ files: [file], title: file.name }); d.close(); }
+      catch (err) { if (err.name !== 'AbortError') toast('A megosztás nem sikerült: ' + err.message, 5000); }
+    } else if (z === 'dl') { download(file, file.name); toast('A ZIP a Letöltések mappába került', 4000); d.close(); }
+    else if (z === 'close') d.close();
+  };
+  d.showModal();
 }
 
 /** Képek mentése a telefon galériájába. Webes app ezt csak gombnyomásra teheti meg:
@@ -532,21 +560,26 @@ async function flushQueue() {
 async function uploadPending(only) {
   const list = (await photosAll()).filter(p => !p.uploaded && (!only || p.project === only))
     .sort((a, b) => a.project.localeCompare(b.project) || a.point.localeCompare(b.point, 'hu', { numeric: true }) || a.seq - b.seq);
-  let done = 0, failed = 0, lastErr = '';
-  for (let i = 0; i < list.length; i++) {
-    const p = list[i];
-    S.progress = { i: i + 1, n: list.length }; showProgress();
+  let done = 0, failed = 0, lastErr = '', next = 0, fatal = null;
+  // Egyszerre legfeljebb UPLOAD_PARALLEL kép megy (a szerver a lassú fájlmentést párhuzamosan végzi).
+  const one = async p => {
     const proj = findProject(p.project) || {}, pt = proj.points?.find(x => x.id === p.point) || {};
     try {
       const j = await postJson({ action: 'upload', fast: true, project: p.project, tervszam: proj.tervszam || '', munka: proj.munka || '',
         point: p.point, name: p.name, uuid: p.uuid, data: await blobToB64(p.blob),
         meta: { time: p.time, lat: p.lat, lon: p.lon, acc: p.acc, eovY: p.eovY, eovX: p.eovX, heading: p.heading,
           type: pt.type || '', py: pt.y ?? null, px: pt.x ?? null, depth: pt.depth ?? null, listNote: pt.note || '' } });
-      await photoPatch(p.id, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' }); done++;    } catch (e) {
-      if (e.net || e.auth) throw e; // értelmetlen folytatni
+      await photoPatch(p.id, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' }); done++;
+    } catch (e) {
+      if (e.net || e.auth) { fatal = fatal || e; return; } // értelmetlen folytatni: a többi szál is leáll
       await photoPatch(p.id, { err: e.message }); failed++; lastErr = e.message;
     }
-  }
+    S.progress = { i: done + failed, n: list.length }; showProgress();
+  };
+  const worker = async () => { while (!fatal && next < list.length) await one(list[next++]); };
+  S.progress = { i: 0, n: list.length }; showProgress();
+  await Promise.all(Array.from({ length: Math.min(UPLOAD_PARALLEL, list.length) }, worker));
+  if (fatal) throw fatal;
   return { done, failed, lastErr };
 }
 async function fetchProjects() {
@@ -706,7 +739,6 @@ SCREENS.project = (r, counts) => {
     <ul id="plist" class="plist">${pointRows(p, counts)}</ul>
     ${p.closed ? '' : '<button class="btn secondary" data-act="new-point">＋ Új feltárás felvétele</button>'}
     <div id="galBtn"></div>
-    <button class="btn secondary" data-act="zip-project" data-p="${esc(p.name)}">Képek mentése ZIP-be (tartalék)</button>
     ${p.source === 'manual' ? '<button class="btn danger" data-act="remove-project">Projekt eltávolítása a telefonról</button>' : ''}`,
     after: async () => {
       const list = (await photosOfProject(p.name)).sort((a, b) => a.point.localeCompare(b.point, 'hu', { numeric: true }) || a.seq - b.seq);
@@ -759,8 +791,10 @@ SCREENS.point = (r, counts) => {
     </div>` : ''}
     <p id="gps" class="gps"></p>
     <p id="compass" class="gps"></p>
-    ${p.closed ? '' : `<button class="btn big" data-act="shoot">📷 FOTÓ KÉSZÍTÉSE</button>
-    <button class="btn secondary" data-act="gallery">Kép választása a galériából</button>`}
+    ${p.closed ? '' : `<button class="btn big" data-act="shoot">📷 FOTÓ KÉSZÍTÉSE</button>`}
+    ${/* v0.4.5: a „Kép választása a galériából” gomb kivezetve. Visszaépítés: ide
+       <button class="btn secondary" data-act="gallery">Kép választása a galériából</button>
+       (az ACT.gallery és az #inGallery input megmaradt). */ ''}
     <div id="photos" class="grid"></div>
     <div id="galBtn"></div>
     <div class="card">
@@ -814,22 +848,20 @@ function liveUpdate() {
     if (!navigator.geolocation) g.textContent = 'A készülék nem ad helyadatot.';
     else if (gpsErr && !fix) { g.textContent = 'GPS: ' + gpsErr; g.classList.add('warn'); }
     else if (!fix) g.textContent = 'GPS: helymeghatározás folyamatban…';
-    else {
-      const eov = EOV(fix.lat, fix.lon);
-      let txt = `GPS ±${Math.round(fix.acc)} m`, warn = fix.acc > 20;
-      if (pt && pt.y != null) { // a távolság és az irány a nyílnál látszik; itt csak a figyelmeztetés
-        const d = Math.hypot(eov.y - pt.y, eov.x - pt.x);
-        txt = d > 30 + fix.acc ? '⚠ Messze vagy a tervezett ponttól – biztosan jó feltárásnál fotózol?' : '';
-        warn = true;
-      } else txt += ` · EOV Y ${fmt0(eov.y)} X ${fmt0(eov.x)}`;
-      g.textContent = txt; g.hidden = !txt; g.classList.add(warn ? 'warn' : 'good');
+    else { // a távolság és az irány a nyílnál, a koordináta alatta látszik; itt csak a figyelmeztetés
+      const eov = EOV(fix.lat, fix.lon), d = pt && pt.y != null ? Math.hypot(eov.y - pt.y, eov.x - pt.x) : 0;
+      g.textContent = d > 30 + fix.acc ? '⚠ Messze vagy a tervezett ponttól – biztosan jó feltárásnál fotózol?' : '';
+      g.classList.add('warn');
     }
+    g.hidden = !g.textContent;
   }
-  if (c && route.s === 'point') {
-    const h = Compass.current();
-    if (h != null) { c.className = 'gps good'; c.textContent = `Tájolás: ${h}° ${compass8(h)} (a fotózás gomb megnyomásakor rögzül)`; }
-    else if (Compass.needsPermission) { c.className = 'gps'; c.innerHTML = '<button class="btn small secondary" data-act="compass">🧭 Iránytű bekapcsolása</button>'; }
-    else { c.className = 'gps'; c.textContent = Compass.denied ? 'Iránytű: nincs engedélyezve' : 'Iránytű: nincs adat (a készülék nem ad tájolást)'; }
+  if (c && route.s === 'point') { // a saját hely EOV-ban (v0.4.5-től a tájolás-sor helyett); iPhone-on az iránytű engedélye
+    const fix = freshFix(), e = fix && EOV(fix.lat, fix.lon);
+    const html = (e ? `<span class="pos">Saját hely (EOV): <b>Y ${fmt0(e.y)} · X ${fmt0(e.x)}</b> <small>±${Math.round(fix.acc)} m</small></span>` : '')
+      + (Compass.needsPermission ? '<button class="btn small secondary" data-act="compass">🧭 Iránytű bekapcsolása</button>' : '');
+    if (c._h !== html) { c._h = html; c.innerHTML = html; } // csak változáskor, hogy a gomb kattintható maradjon
+    c.className = 'gps' + (fix && fix.acc > 20 ? ' warn' : e ? ' good' : '');
+    c.hidden = !html;
   }
   const ng = $('#newGps');
   if (ng && $('#dlgNew').open) {
@@ -860,9 +892,10 @@ SCREENS.upload = (r, counts) => {
       ${b.unsent ? `<p><b>${b.unsent} kép vár</b> · ${fmtMB(b.bytes)} · összesen ${b.n} kép</p><p class="hint">${esc(b.pts.join(' · '))}</p>
         <button class="btn" data-act="upload-proj" data-p="${esc(name)}">Feltöltés</button>`
         : `<p class="ok">✓ mind a ${b.n} kép fent van</p>`}
-      <button class="btn small secondary" data-act="zip-project" data-p="${esc(name)}">ZIP mentés (tartalék)</button>
+      <button class="btn small secondary" data-act="zip-project" data-p="${esc(name)}">ZIP – küldés e-mailben / mentés</button>
     </li>`; }).join('')}</ul>
-    <p class="hint">A képek automatikusan feltöltődnek, amikor van internet. Ha sokáig nincs térerő, a ZIP-mentéssel a képek a telefon Letöltések mappájába menthetők.</p>` };
+    <p class="hint">A képek automatikusan feltöltődnek, amikor van internet. Ha sokáig nincs térerő, a ZIP-pel a projekt képei
+      (és az adatok.csv) egy fájlban elküldhetők vagy a Letöltések mappába menthetők.</p>` };
 };
 
 SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
@@ -889,13 +922,18 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
       <b>🖼 Mentés a telefon galériájába</b>. iPhone-on a Megosztás lap nyílik meg: válaszd a <b>Képek mentése</b>
       (Mentés a Fotókba) lehetőséget. Androidon a képek letöltődnek, és a Galéria <b>Download</b> albumában jelennek meg.
       Webes app ezt magától nem teheti meg, csak gombnyomásra.</p>
+    <h2>Képek küldése e-mailben (ZIP)</h2>
+    <p>Feltöltés menü → a projektnél <b>ZIP – küldés e-mailben / mentés</b>. A projekt összes képe és az adatok.csv egy
+      ZIP fájlba kerül. iPhone-on a <b>📤 Megosztás</b> gombbal rögtön a Mail (vagy más app) nyílik a csatolt fájllal.
+      Androidon a ZIP a <b>Letöltések</b> mappába kerül; onnan a levelezőben: Csatolás → Fájlok → Letöltések.
+      20 MB fölött az e-mail általában nem megy át – ilyenkor inkább a feltöltést használd.</p>
     <h2>Új feltárás a terepen</h2>
     <p>A projekt listája alján: <b>＋ Új feltárás felvétele</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
     <h2>Iránytű</h2>
     <p><b>Nyíl a ponthoz:</b> a feltárás képernyőn a kék nyíl a tervezett pont felé mutat, mellette a távolság és az
       égtáj. Tartsd a telefont magad előtt (vízszintesen vagy függőlegesen), és fordulj arra, amerre a nyíl mutat.
       Ha a GPS pontosságán belül vagy, zöld „A ponton vagy” felirat jelenik meg. A nyíl a GPS pontossága miatt
-      néhány méteren belül már bizonytalan.</p>
+      néhány méteren belül már bizonytalan. Alatta a saját helyed látszik EOV-ban, a GPS pontosságával.</p>
     <p>A tájolás pontossága kb. ±10–20°. Fém (autó, fúrógép, vasbeton, csövek) a közelben elronthatja: lépj el tőle pár métert.
       iPhone-on egyszer engedélyezni kell: a feltárás képernyőn <b>🧭 Iránytű bekapcsolása</b>.</p>
     <h2>Ha nincs internet</h2>

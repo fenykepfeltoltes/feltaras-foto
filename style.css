@@ -89,6 +89,8 @@ textarea{resize:vertical}
 .navtxt small.warn{color:var(--warn)}
 .gps.good{border-color:var(--ok);color:var(--ok)}.gps.warn{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 .gps .btn{margin:0}
+.gps .pos{display:block}.gps .pos+.btn{margin-top:8px}
+#dlgZip h2{margin:0 0 8px}#dlgZip .btn{margin-top:8px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px;margin:12px 0}
 .ph{position:relative;background:var(--card);border:var(--border) solid var(--line-soft);border-radius:10px;overflow:hidden}
 .ph img{display:block;width:100%;aspect-ratio:1;object-fit:cover;cursor:pointer}
