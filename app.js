@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4';
+const VERSION = '0.4.1';
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
 // ================= IndexedDB =================
@@ -43,6 +43,11 @@ const kvDel = k => tx('kv', 'readwrite', s => s.delete(k));
 const photoAdd = p => tx('photos', 'readwrite', s => s.add(p));
 const photoPut = p => tx('photos', 'readwrite', s => s.put(p));
 const photoDel = id => tx('photos', 'readwrite', s => s.delete(id));
+/** Mezők frissítése a tárolt rekordon (közben törölt képet nem hoz vissza, más mezőt nem ír felül). */
+const photoPatch = (id, fields) => tx('photos', 'readwrite', s => {
+  const g = s.get(id);
+  g.onsuccess = () => { if (g.result) s.put(Object.assign(g.result, fields)); };
+});
 const photosAll = () => tx('photos', 'readonly', s => s.getAll());
 const pk = (proj, pt) => proj + '\u0001' + pt;
 const photosOf = (proj, pt) => tx('photos', 'readonly', s => s.index('pkey').getAll(pk(proj, pt)));
@@ -408,6 +413,23 @@ async function zipPhotos(list, base) {
   } finally { busy(false); }
 }
 
+/** Képek mentése a telefon galériájába. Webes app ezt csak gombnyomásra teheti meg:
+ *  iPhone-on a Megosztás lap nyílik („Mentés a Fotókba” / „Kép mentése”), máshol letöltés (Galéria → Download album). */
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+async function saveToGallery(list) {
+  if (!list.length) { toast('Nincs kép'); return; }
+  const files = list.map(p => new File([p.blob], p.remoteName || p.name, { type: 'image/jpeg', lastModified: Date.parse(p.time) || Date.now() }));
+  if (isIOS && navigator.canShare?.({ files })) {
+    try { await navigator.share({ files }); }
+    catch (e) { if (e.name === 'AbortError') return; toast('A mentés nem sikerült: ' + e.message, 5000); return; }
+  } else {
+    for (let i = 0; i < files.length; i++) { download(files[i], files[i].name); if (i < files.length - 1) await new Promise(r => setTimeout(r, 400)); }
+    toast(`${files.length} kép letöltve – a Galéria „Download” albumában találod`, 4500);
+  }
+  for (const p of list) if (!p.gallery) { p.gallery = true; await photoPatch(p.id, { gallery: true }); }
+  render();
+}
+
 // ================= Állapot =================
 const S = {
   settings: { maxPx: 2048, targetKB: 500, watermark: true, autoUpload: true, code: '', uploadUrl: '' },
@@ -484,6 +506,7 @@ async function doSync({ upload = S.settings.autoUpload, only = null, manual = fa
   try {
     await flushQueue();
     if (upload) up = await uploadPending(only);
+    await sendFinish();
     await fetchProjects();
     S.lastSync = Date.now(); S.syncErr = up && up.failed ? `${up.failed} kép feltöltése nem sikerült: ${up.lastErr}` : '';
     kvSet('lastSync', S.lastSync);
@@ -495,10 +518,25 @@ async function doSync({ upload = S.settings.autoUpload, only = null, manual = fa
     S.progress = null; setNet(); refresh();
   }
 }
+/** A "kész" jelzés: a szerver a csomag végén egyszer írja újra a CSV-t és a Haladás lapot.
+ *  Telefonon tárolva, így megszakadt feltöltés után a következő szinkron pótolja. */
+async function markFinish(project, uploaded = 0) {
+  const f = (await kvGet('finish')) || { projects: [], uploaded: 0 };
+  if (!f.projects.includes(project)) f.projects.push(project);
+  f.uploaded += uploaded;
+  await kvSet('finish', f);
+}
+async function sendFinish() {
+  const f = await kvGet('finish');
+  if (!f || !f.projects.length) return;
+  await postJson({ action: 'finish', projects: f.projects, uploaded: f.uploaded });
+  await kvSet('finish', { projects: [], uploaded: 0 });
+}
 async function flushQueue() {
   if (!S.queue.length) return;
   const batch = S.queue.slice();
-  await postJson({ action: 'update', changes: batch });
+  await postJson({ action: 'update', changes: batch, fast: true });
+  for (const p of new Set(batch.map(q => q.project))) await markFinish(p);
   const sent = new Set(batch.map(q => q.qid));
   S.queue = S.queue.filter(q => !sent.has(q.qid));
   await saveQueue();
@@ -512,15 +550,15 @@ async function uploadPending(only) {
     S.progress = { i: i + 1, n: list.length }; showProgress();
     const proj = findProject(p.project) || {}, pt = proj.points?.find(x => x.id === p.point) || {};
     try {
-      const j = await postJson({ action: 'upload', project: p.project, tervszam: proj.tervszam || '', munka: proj.munka || '',
+      const j = await postJson({ action: 'upload', fast: true, project: p.project, tervszam: proj.tervszam || '', munka: proj.munka || '',
         point: p.point, name: p.name, uuid: p.uuid, data: await blobToB64(p.blob),
         meta: { time: p.time, lat: p.lat, lon: p.lon, acc: p.acc, eovY: p.eovY, eovX: p.eovX, heading: p.heading,
           type: pt.type || '', py: pt.y ?? null, px: pt.x ?? null, depth: pt.depth ?? null, listNote: pt.note || '' } });
-      Object.assign(p, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' });
-      await photoPut(p); done++;
+      await photoPatch(p.id, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' }); done++;
+      await markFinish(p.project, j.duplicate ? 0 : 1);
     } catch (e) {
       if (e.net || e.auth) throw e; // értelmetlen folytatni
-      p.err = e.message; await photoPut(p); failed++; lastErr = e.message;
+      await photoPatch(p.id, { err: e.message }); failed++; lastErr = e.message;
     }
   }
   return { done, failed, lastErr };
@@ -681,9 +719,25 @@ SCREENS.project = (r, counts) => {
     <div class="seg">${[['all', 'Mind'], ['todo', 'Hátravan'], ['done', 'Kész']].map(([k, l]) => `<button data-act="filter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <ul id="plist" class="plist">${pointRows(p, counts)}</ul>
     ${p.closed ? '' : '<button class="btn secondary" data-act="new-point">＋ Új feltárás felvétele</button>'}
+    <div id="galBtn"></div>
     <button class="btn secondary" data-act="zip-project" data-p="${esc(p.name)}">Képek mentése ZIP-be (tartalék)</button>
-    ${p.source === 'manual' ? '<button class="btn danger" data-act="remove-project">Projekt eltávolítása a telefonról</button>' : ''}` };
+    ${p.source === 'manual' ? '<button class="btn danger" data-act="remove-project">Projekt eltávolítása a telefonról</button>' : ''}`,
+    after: async () => {
+      const list = (await photosOfProject(p.name)).sort((a, b) => a.point.localeCompare(b.point, 'hu', { numeric: true }) || a.seq - b.seq);
+      galleryButton(list, 'A projekt');
+    } };
 };
+/** A galéria-gomb; a képlista előre betöltve, mert az iPhone a Megosztás lapot csak közvetlen gombnyomásra nyitja meg. */
+let galList = [];
+function galleryButton(list, what) {
+  const g = $('#galBtn');
+  if (!g) return;
+  galList = list;
+  const news = list.filter(x => !x.gallery).length;
+  g.innerHTML = !list.length ? '' : news
+    ? `<button class="btn secondary" data-act="gallery-save">🖼 Mentés a telefon galériájába (${news} új kép)</button>`
+    : `<button class="btn small secondary" data-act="gallery-save" data-all="1">🖼 ${what} képei a galériában ✓ – újra mentés</button>`;
+}
 function pointRows(p, counts) {
   const q = S.search.trim().toLowerCase(), me = S.me?.name;
   const rows = p.points.filter(pt => !q || pt.id.toLowerCase().includes(q) || (pt.type || '').toLowerCase().includes(q) || (pt.note || '').toLowerCase().includes(q))
@@ -718,6 +772,7 @@ SCREENS.point = (r, counts) => {
     ${p.closed ? '' : `<button class="btn big" data-act="shoot">📷 FOTÓ KÉSZÍTÉSE</button>
     <button class="btn secondary" data-act="gallery">Kép választása a galériából</button>`}
     <div id="photos" class="grid"></div>
+    <div id="galBtn"></div>
     <div class="card">
       <p class="hint">${team}</p>
       <button class="btn ${s.done ? 'okbtn' : 'secondary'}" data-act="toggle-done">${s.done ? '✓ KÉSZ' : 'Megjelölés késznek'}</button>
@@ -736,8 +791,9 @@ async function renderPhotos(p, pt) {
     return `<div class="ph"><img src="${u}" data-view="${ph.id}" alt="${esc(ph.name)}">
       ${ph.uploaded ? '<b class="tag ok">✓ fent</b>' : '<b class="tag warn">vár</b>'}
       <button class="del" data-act="del-photo" data-id="${ph.id}" aria-label="Törlés">✕</button>
-      <span>${esc(ph.remoteName || ph.name)}${ph.heading != null ? ` · ${ph.heading}° ${compass8(ph.heading)}` : ''}</span></div>`;
+      <span>${esc(ph.remoteName || ph.name)}${ph.heading != null ? ` · ${ph.heading}° ${compass8(ph.heading)}` : ''}${ph.gallery ? ' · 🖼' : ''}</span></div>`;
   }).join('');
+  galleryButton(list, 'A pont');
 }
 /** GPS és iránytű kijelzése a pont képernyőn (élőben frissül). */
 function liveUpdate() {
@@ -809,6 +865,20 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
       <li>Ha végeztél a ponttal: <b>Megjelölés késznek</b>. A csapattársad is látja; a megjegyzést is.</li>
       <li><b>Feltöltés</b>: a képek maguktól feltöltődnek, amikor van internet. A Feltöltés menüben látod, mi vár még.</li>
     </ol>
+    <h2>Telepítés a telefonra</h2>
+    <p><b>iPhone:</b> nyisd meg az appot a <b>Safari</b>ban → alul a <b>Megosztás</b> gomb (négyzet felfelé nyíllal) →
+      <b>Főképernyőhöz adás</b> → Hozzáadás. Ezután a főképernyőn lévő ikonnal indítsd.
+      (Újabb iOS-en Chrome-ból és Edge-ből is működik ugyanígy a Megosztás menüből.)</p>
+    <p><b>Android:</b> Chrome-ban a jobb felső ⋮ menü → <b>Telepítés</b> vagy <b>Hozzáadás a kezdőképernyőhöz</b>.</p>
+    <p class="hint">Fontos: a telepített app és a böngésző külön tárolja az adatokat. Mindig ugyanonnan indítsd (a főképernyő
+      ikonjáról). Ha váltanál, előbb tölts fel minden képet. iPhone-on a telepítés azért is kell, hogy a rendszer ne törölje
+      a régóta nem használt app adatait.</p>
+    <h2>Hol vannak a képek?</h2>
+    <p>Az app a saját tárhelyén őrzi a képeket, nem a Fotók / Galéria alkalmazásban. Feltöltés után az iroda tárhelyén is
+      megvannak. Ha a telefon galériájába is kellenek: a feltárás (vagy a projekt) képernyőn
+      <b>🖼 Mentés a telefon galériájába</b>. iPhone-on a Megosztás lap nyílik meg: válaszd a <b>Képek mentése</b>
+      (Mentés a Fotókba) lehetőséget. Androidon a képek letöltődnek, és a Galéria <b>Download</b> albumában jelennek meg.
+      Webes app ezt magától nem teheti meg, csak gombnyomásra.</p>
     <h2>Új feltárás a terepen</h2>
     <p>A projekt listája alján: <b>＋ Új feltárás felvétele</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
     <h2>Iránytű</h2>
@@ -899,6 +969,7 @@ const ACT = {
     S.projects = S.projects.filter(x => x !== p); await saveProjects();
     go({ s: 'projects' }, false);
   },
+  'gallery-save': el => saveToGallery(el.dataset.all ? galList : galList.filter(x => !x.gallery)), // nincs await előtte (iPhone)
   'zip-project': async el => zipPhotos(await photosOfProject(el.dataset.p), el.dataset.p),
   'zip-all': async () => zipPhotos(await photosAll(), 'feltaras_fotok'),
   'upload-all': () => sync({ upload: true, manual: true }),
