@@ -78,6 +78,15 @@ textarea{resize:vertical}
 /* Pont képernyő */
 .gps{font-size:var(--fs-small);font-weight:600;padding:10px 12px;border-radius:10px;background:var(--card);border:var(--border) solid var(--line-soft);margin:8px 0}
 .gps:empty{display:none}
+/* Iránytű-nyíl a tervezett pont felé */
+.navcard{display:flex;align-items:center;gap:16px;padding:12px 16px}
+.navarrow{flex:0 0 auto;width:64px;height:64px;fill:var(--brand);transition:transform .25s linear}
+.navarrow.off{fill:var(--line-soft);opacity:.6}
+.navarrow.here{fill:var(--ok)}
+.navtxt{display:flex;flex-direction:column;min-width:0}
+.navtxt b{font-size:30px;line-height:1.15}
+.navtxt small{font-size:var(--fs-small);color:var(--muted);font-weight:600}
+.navtxt small.warn{color:var(--warn)}
 .gps.good{border-color:var(--ok);color:var(--ok)}.gps.warn{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 .gps .btn{margin:0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px;margin:12px 0}

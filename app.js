@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.3';
+const VERSION = '0.4.4';
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
 // ================= IndexedDB =================
@@ -753,6 +753,10 @@ SCREENS.point = (r, counts) => {
       ${pt.note ? `<p>${esc(pt.note)}</p>` : ''}
       <p class="hint">${pt.y != null ? `Tervezett hely: EOV Y ${fmt0(pt.y)} · X ${fmt0(pt.x)}` : 'Nincs tervezett koordináta'}${pt.field ? ' · terepen felvett pont' : ''}</p>
     </div>
+    ${pt.y != null ? `<div class="card navcard">
+      <svg id="navArrow" class="navarrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1l8.5 10H15v12H9V11H3.5z"/></svg>
+      <div class="navtxt"><b id="navDist">GPS…</b><small id="navSub"></small></div>
+    </div>` : ''}
     <p id="gps" class="gps"></p>
     <p id="compass" class="gps"></p>
     ${p.closed ? '' : `<button class="btn big" data-act="shoot">📷 FOTÓ KÉSZÍTÉSE</button>
@@ -781,9 +785,29 @@ async function renderPhotos(p, pt) {
   }).join('');
   galleryButton(list, 'A pont');
 }
+/** Nyíl a tervezett pont felé: irány = (a pont iránya tőlem) − (amerre a telefon néz). Ugrás nélkül fordul 359°→0°-nál. */
+let navRot = 0;
+function updateNav(pt, fix) {
+  const a = $('#navArrow'), dist = $('#navDist'), sub = $('#navSub');
+  if (!a || !pt || pt.y == null) return;
+  if (!fix) { a.classList.add('off'); dist.textContent = gpsErr ? 'Nincs GPS' : 'GPS keresése…'; sub.textContent = gpsErr || ''; return; }
+  const eov = EOV(fix.lat, fix.lon), d = Math.hypot(eov.y - pt.y, eov.x - pt.x);
+  const brg = (Math.atan2(pt.y - eov.y, pt.x - eov.x) * 180 / Math.PI + 360) % 360, h = Compass.current();
+  const acc = Math.round(fix.acc), here = d < Math.max(3, fix.acc);
+  dist.textContent = here ? 'A ponton vagy' : `${fmtDist(d)}, ${compass8(brg)}`;
+  sub.textContent = `GPS ±${acc} m${fix.acc > 20 ? ' – pontatlan' : ''}${!here && h == null ? ' · a nyílhoz iránytű kell' : ''}`;
+  sub.className = fix.acc > 20 ? 'warn' : '';
+  a.classList.toggle('off', here || h == null);
+  a.classList.toggle('here', here);
+  if (h != null && !here) {
+    const want = brg - h, step = ((want - navRot) % 360 + 540) % 360 - 180;
+    navRot += step; a.style.transform = `rotate(${navRot}deg)`;
+  } else { navRot = 0; a.style.transform = ''; } // iránytű nélkül / a ponton: ne mutasson félrevezető irányt
+}
 /** GPS és iránytű kijelzése a pont képernyőn (élőben frissül). */
 function liveUpdate() {
   const g = $('#gps'), c = $('#compass');
+  if (route.s === 'point') updateNav(findProject(route.p)?.points.find(x => x.id === route.id), navigator.geolocation ? freshFix() : null);
   if (g && route.s === 'point') {
     const pt = findProject(route.p)?.points.find(x => x.id === route.id), fix = freshFix();
     g.className = 'gps';
@@ -793,12 +817,12 @@ function liveUpdate() {
     else {
       const eov = EOV(fix.lat, fix.lon);
       let txt = `GPS ±${Math.round(fix.acc)} m`, warn = fix.acc > 20;
-      if (pt && pt.y != null) {
-        const d = Math.hypot(eov.y - pt.y, eov.x - pt.x), dir = compass8((Math.atan2(pt.y - eov.y, pt.x - eov.x) * 180 / Math.PI + 360) % 360);
-        txt += ` · a pont ${fmtDist(d)}-re${d >= 3 ? `, ${dir} felé` : ''}`;
-        if (d > 30 + fix.acc) { warn = true; txt += ' ⚠'; }
+      if (pt && pt.y != null) { // a távolság és az irány a nyílnál látszik; itt csak a figyelmeztetés
+        const d = Math.hypot(eov.y - pt.y, eov.x - pt.x);
+        txt = d > 30 + fix.acc ? '⚠ Messze vagy a tervezett ponttól – biztosan jó feltárásnál fotózol?' : '';
+        warn = true;
       } else txt += ` · EOV Y ${fmt0(eov.y)} X ${fmt0(eov.x)}`;
-      g.textContent = txt; g.classList.add(warn ? 'warn' : 'good');
+      g.textContent = txt; g.hidden = !txt; g.classList.add(warn ? 'warn' : 'good');
     }
   }
   if (c && route.s === 'point') {
@@ -868,6 +892,10 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
     <h2>Új feltárás a terepen</h2>
     <p>A projekt listája alján: <b>＋ Új feltárás felvétele</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
     <h2>Iránytű</h2>
+    <p><b>Nyíl a ponthoz:</b> a feltárás képernyőn a kék nyíl a tervezett pont felé mutat, mellette a távolság és az
+      égtáj. Tartsd a telefont magad előtt (vízszintesen vagy függőlegesen), és fordulj arra, amerre a nyíl mutat.
+      Ha a GPS pontosságán belül vagy, zöld „A ponton vagy” felirat jelenik meg. A nyíl a GPS pontossága miatt
+      néhány méteren belül már bizonytalan.</p>
     <p>A tájolás pontossága kb. ±10–20°. Fém (autó, fúrógép, vasbeton, csövek) a közelben elronthatja: lépj el tőle pár métert.
       iPhone-on egyszer engedélyezni kell: a feltárás képernyőn <b>🧭 Iránytű bekapcsolása</b>.</p>
     <h2>Ha nincs internet</h2>
@@ -1068,7 +1096,7 @@ function bind() {
   window.addEventListener('offline', () => { setNet(); refresh(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - S.lastSync > 30000) sync(); });
   setInterval(() => { if (!document.hidden && navigator.onLine && Date.now() - S.lastSync > 120000) sync(); }, 30000);
-  setInterval(() => { if (route.s === 'point') liveUpdate(); }, 700);
+  setInterval(() => { if (route.s === 'point' && !document.hidden) liveUpdate(); }, 250); // a nyíl folyamatos forgásához
 }
 async function openViewer(id) {
   const p = (await photosAll()).find(x => x.id === id); if (!p) return;
