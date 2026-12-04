@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Feltárás fotó</title>
-<meta name="theme-color" content="#1f5fa8">
+<meta name="theme-color" content="#0039a6">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
@@ -14,67 +14,39 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <div><h1>Feltárás fotó</h1><span id="projName"></span></div>
-  <button id="btnSettings" class="icon" aria-label="Beállítások">⚙</button>
+<header id="top">
+  <button id="btnBack" class="hdr-btn" aria-label="Vissza" hidden>‹</button>
+  <div class="hdr-txt"><h1 id="title">Feltárás fotó</h1><span id="sub"></span></div>
+  <span id="net" class="net" title="Kapcsolat"></span>
+  <button id="btnSet" class="hdr-btn" aria-label="Beállítások">⚙</button>
 </header>
 
-<main>
-  <section id="v-list">
-    <label class="btn secondary">Lista beolvasása (CSV / Excel)
-      <input type="file" id="fileList" accept=".csv,.txt,.xlsx,text/csv" hidden>
-    </label>
-    <input id="search" type="search" placeholder="Keresés feltárás jelére…" autocomplete="off">
-    <p id="empty" class="hint">Még nincs lista. Olvasd be a feltárások listáját (CSV vagy Excel).
-      Az első oszlop a feltárás jele; opcionálisan lehet <b>EOV Y</b>, <b>EOV X</b> és <b>Megjegyzés</b> oszlop is.</p>
-    <ul id="points"></ul>
-    <button id="sendAll" class="btn" hidden></button>
-  </section>
+<main id="view"></main>
 
-  <section id="v-point" hidden>
-    <button id="back" class="link">‹ Vissza a listához</button>
-    <h2 id="ptTitle"></h2>
-    <p id="ptNote" class="hint"></p>
-    <p id="ptCoord" class="hint"></p>
-    <p id="gps" class="gps"></p>
-    <label class="btn big">📷 Fotó készítése
-      <input type="file" id="cam" accept="image/*" capture="environment" hidden>
-    </label>
-    <label class="link small center">vagy kép választása a galériából
-      <input type="file" id="gallery" accept="image/*" multiple hidden>
-    </label>
-    <div id="photos" class="grid"></div>
-    <button id="sendPoint" class="btn" hidden></button>
-  </section>
-</main>
+<nav id="tabbar" aria-label="Fő menü"></nav>
 
-<dialog id="dlgSettings">
-  <form method="dialog">
-    <h2>Beállítások</h2>
-    <label>Projekt neve<input id="setProject" type="text"></label>
-    <label>Kép mérete (hosszabbik oldal)
-      <select id="setMaxPx"><option value="1600">1600 px</option><option value="2048">2048 px</option><option value="2560">2560 px</option></select>
-    </label>
-    <label>Célméret képenként
-      <select id="setTarget"><option value="300">kb. 0,3 MB</option><option value="500">kb. 0,5 MB</option><option value="800">kb. 0,8 MB</option></select>
-    </label>
-    <label class="row"><input id="setWm" type="checkbox"> Vízjel a képen (feltárás jele)</label>
-    <h3>Feltöltés</h3>
-    <label>Hozzáférési kód<input id="setCode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <label>Feltöltési cím (csak ha az irodától ilyet kaptál)<input id="setUrl" type="url" autocomplete="off" placeholder="https://script.google.com/macros/s/…/exec"></label>
-    <button type="button" id="btnPing" class="btn secondary">Kapcsolat ellenőrzése</button>
-    <h3>Egyéb</h3>
-    <button type="button" id="btnZip" class="btn secondary">Összes kép letöltése ZIP-ben</button>
-    <button type="button" id="btnWipe" class="btn danger">Minden adat törlése a telefonról</button>
-    <div class="actions"><button value="cancel" class="btn secondary">Mégse</button><button id="btnSaveSet" value="ok" class="btn">Mentés</button></div>
-    <p class="hint" id="storageInfo"></p>
+<!-- Rejtett fájlválasztók: a képernyők gombjai indítják őket -->
+<input type="file" id="inCam" accept="image/*" capture="environment" hidden>
+<input type="file" id="inGallery" accept="image/*" multiple hidden>
+<input type="file" id="inList" accept=".csv,.txt,.xlsx,text/csv" hidden>
+
+<dialog id="dlgNew">
+  <form method="dialog" id="frmNew">
+    <h2>Új feltárás felvétele</h2>
+    <p class="hint">A pont a csapatod listájához kerül, és az iroda is látja (Terepi pontok).</p>
+    <label>Jel (kötelező)<input id="newId" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
+    <label>Típus<input id="newType" type="text" list="typeList" autocomplete="off"></label>
+    <datalist id="typeList"><option value="fúrás"><option value="CPT"><option value="szonda"><option value="kutatóárok"><option value="talajvízkút"><option value="egyéb"></datalist>
+    <label class="row"><input id="newUseGps" type="checkbox" checked> A jelenlegi GPS-hely legyen a pont helye</label>
+    <p id="newGps" class="gps"></p>
+    <label>Megjegyzés<textarea id="newNote" rows="2"></textarea></label>
+    <div class="actions"><button value="cancel" formnovalidate class="btn secondary">Mégse</button><button id="btnNewOk" value="ok" class="btn">Felvétel</button></div>
   </form>
 </dialog>
 
 <div id="viewer" hidden><img alt=""><p></p></div>
 <div id="busy" hidden><div>Feldolgozás…</div></div>
-<div id="toast"></div>
-<footer>v0.3</footer>
+<div id="toast" role="status"></div>
 <script src="app.js"></script>
 </body>
 </html>
