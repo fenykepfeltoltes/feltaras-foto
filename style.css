@@ -98,6 +98,8 @@ textarea{resize:vertical}
 .pl{flex:1;min-width:0;display:flex;flex-direction:column}
 .pl small{color:var(--muted);font-size:15px}
 .pl small.team{color:var(--brand);font-weight:600}
+.pl small.kozmu{color:var(--warn);font-weight:600}
+.card.info .kozmu{background:var(--warn-bg);color:var(--warn);border-radius:8px;padding:6px 10px;margin:6px 0}
 .jel{font-size:var(--fs-big);font-weight:800}
 .pr{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
 

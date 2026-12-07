@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -135,7 +135,7 @@ function sheetXmlRows(doc, ss) {
 }
 const norm = s => String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
 const numv = v => { if (v == null || v === '') return null; const n = parseFloat(String(v).replace(/\s/g, '').replace(',', '.')); return isFinite(n) ? n : null; };
-/** Fejléc alapján (bármilyen sorrendben): Jel | Típus | EOV Y | EOV X | Mélység (m) | Megjegyzés. Csak a Jel kötelező. */
+/** Fejléc alapján (bármilyen sorrendben): Jel | Típus | EOV Y | EOV X | Mélység (m) | Közmű | Megjegyzés. Csak a Jel kötelező. */
 function toPoints(rows) {
   if (!rows.length) return [];
   const h = rows[0].map(norm);
@@ -145,7 +145,8 @@ function toPoints(rows) {
     return i;
   };
   let iId = find('jel', 'azonosito', 'feltaras', 'pont', 'id');
-  const iT = find('tipus'), iY = find('eovy', 'y'), iX = find('eovx', 'x'), iD = find('melyseg'), iN = find('megjegyzes', 'megj', 'leiras');
+  const iT = find('tipus'), iY = find('eovy', 'y'), iX = find('eovx', 'x'), iD = find('melyseg'), iN = find('megjegyzes', 'megj', 'leiras'),
+    iK = find('kozmu', 'kozmuvek');
   let body = rows.slice(1);
   if (iId < 0) { iId = 0; if (iY < 0 && iX < 0) body = rows; } // nincs fejléc
   const seen = new Set(), out = [];
@@ -156,7 +157,7 @@ function toPoints(rows) {
     let y = iY >= 0 ? numv(r[iY]) : null, x = iX >= 0 ? numv(r[iX]) : null;
     if (y != null && x != null && y < x) [y, x] = [x, y]; // EOV: Y mindig nagyobb
     out.push({ id, type: iT >= 0 ? String(r[iT] ?? '').trim() : '', y, x, depth: iD >= 0 ? numv(r[iD]) : null,
-      note: iN >= 0 ? String(r[iN] ?? '').trim() : '' });
+      note: iN >= 0 ? String(r[iN] ?? '').trim() : '', kozmu: iK >= 0 ? String(r[iK] ?? '').trim() : '' });
   }
   return out;
 }
@@ -362,7 +363,7 @@ async function addExif(blob, fix, date, desc, heading) {
 // ================= Tartalék export: CSV + ZIP =================
 const CSV_HEAD = ['kep_neve', 'feltaras_jele', 'tipus', 'datum', 'ido', 'szelesseg_WGS84', 'hosszusag_WGS84', 'EOV_Y', 'EOV_X',
   'GPS_pontossag_m', 'tajolas_fok', 'tajolas_egtaj', 'tavolsag_tervezett_ponttol_m', 'irany_a_ponttol', 'pont_fele_nezett',
-  'tervezett_EOV_Y', 'tervezett_EOV_X', 'tervezett_melyseg_m', 'megjegyzes_lista', 'megjegyzes_terepi', 'kesz', 'meret_kB', 'feltoltve'];
+  'tervezett_EOV_Y', 'tervezett_EOV_X', 'tervezett_melyseg_m', 'kozmu_lista', 'megjegyzes_lista', 'megjegyzes_terepi', 'kesz', 'meret_kB', 'feltoltve'];
 function makeCsv(photos) {
   const dec = (v, n) => v == null ? '' : Number(v).toFixed(n).replace('.', ',');
   const lines = photos.map(p => {
@@ -370,7 +371,7 @@ function makeCsv(photos) {
     const d = derive(p, pt.y, pt.x), t = new Date(p.time);
     return [p.remoteName || p.name, p.point, pt.type || '', fmtDate(t), fmtTime(t), dec(p.lat, 7), dec(p.lon, 7), dec(p.eovY, 2), dec(p.eovX, 2),
       dec(p.acc, 1), p.heading == null ? '' : p.heading, p.heading == null ? '' : compass8(p.heading), dec(d.dist, 1), d.from, d.facing,
-      dec(pt.y, 2), dec(pt.x, 2), dec(pt.depth, 1), pt.note || '', s.note || '', s.done ? 'igen' : 'nem',
+      dec(pt.y, 2), dec(pt.x, 2), dec(pt.depth, 1), pt.kozmu || '', pt.note || '', s.note || '', s.done ? 'igen' : 'nem',
       Math.round(p.blob.size / 1024), p.uploaded ? 'igen' : 'nem'].map(v => String(v ?? '').replace(/[;\r\n]+/g, ' ')).join(';');
   });
   return new Blob(['﻿' + CSV_HEAD.join(';') + '\r\n' + lines.join('\r\n') + '\r\n'], { type: 'text/csv' });
@@ -616,7 +617,7 @@ async function uploadPending(only) {
       const j = await postJson({ action: 'upload', fast: true, project: p.project, tervszam: proj.tervszam || '', munka: proj.munka || '',
         point: p.point, name: p.name, uuid: p.uuid, data: await blobToB64(p.blob),
         meta: { time: p.time, lat: p.lat, lon: p.lon, acc: p.acc, eovY: p.eovY, eovX: p.eovX, heading: p.heading,
-          type: pt.type || '', py: pt.y ?? null, px: pt.x ?? null, depth: pt.depth ?? null, listNote: pt.note || '' } });
+          type: pt.type || '', py: pt.y ?? null, px: pt.x ?? null, depth: pt.depth ?? null, listNote: pt.note || '', listKozmu: pt.kozmu || '' } });
       await photoPatch(p.id, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' }); done++;
       lastUpAt = Date.now(); markUploaded(p.id);
     } catch (e) {
@@ -698,7 +699,8 @@ function listDiff(lp, sp) {
     if (!o) { if (!mine.has(np.id)) ch.added.push(np.id); continue; }
     old.delete(np.id);
     if (far(o.y, np.y) || far(o.x, np.x)) ch.moved.push(np.id);
-    else if ((o.type || '') !== (np.type || '') || (o.depth ?? null) !== (np.depth ?? null) || (o.note || '') !== (np.note || '')) ch.changed.push(np.id);
+    else if ((o.type || '') !== (np.type || '') || (o.depth ?? null) !== (np.depth ?? null) || (o.note || '') !== (np.note || '')
+      || (o.kozmu || '') !== (np.kozmu || '')) ch.changed.push(np.id);
   }
   ch.removed = [...old.keys()];
   return ch.added.length || ch.removed.length || ch.moved.length || ch.changed.length ? ch : null;
@@ -906,7 +908,7 @@ function pointRows(p, counts) {
   const q = S.search.trim().toLowerCase(), me = S.me?.name;
   const fix = nearSort() ? freshFix() : null, here = fix && EOV(fix.lat, fix.lon);
   const byId = (a, b) => a.pt.id.localeCompare(b.pt.id, 'hu', { numeric: true });
-  const rows = p.points.filter(pt => !q || pt.id.toLowerCase().includes(q) || (pt.type || '').toLowerCase().includes(q) || (pt.note || '').toLowerCase().includes(q))
+  const rows = p.points.filter(pt => !q || pt.id.toLowerCase().includes(q) || (pt.type || '').toLowerCase().includes(q) || (pt.note || '').toLowerCase().includes(q) || (pt.kozmu || '').toLowerCase().includes(q))
     .map(pt => ({ pt, s: pstat(p, pt.id), c: counts[pk(p.name, pt.id)] || { n: 0, unsent: 0 },
       d: here && pt.y != null && pt.x != null ? Math.hypot(pt.y - here.y, pt.x - here.x) : null,
       b: here && pt.y != null && pt.x != null ? (Math.atan2(pt.y - here.y, pt.x - here.x) * 180 / Math.PI + 360) % 360 : null }))
@@ -918,7 +920,7 @@ function pointRows(p, counts) {
     const info = [pt.type, pt.depth != null ? `${String(pt.depth).replace('.', ',')} m` : '', pt.field ? 'terepi pont' : '', pt.removed ? 'törölve a listából' : ''].filter(Boolean).join(' · ');
     const other = s.lastBy && s.lastBy !== me ? `${esc(s.lastBy)}: ${s.photos} kép · ${fmtWhen(s.lastAt)}` : s.photos ? `${s.photos} kép a szerveren` : '';
     return `<li><button class="prow ${s.done ? 'isdone' : ''}" data-act="open-point" data-id="${esc(pt.id)}">
-      <span class="pl"><b class="jel">${esc(pt.id)}</b>${info ? `<small>${esc(info)}</small>` : ''}${pt.note ? `<small>${esc(pt.note)}</small>` : ''}${s.note ? `<small class="team">📝 ${esc(s.note)}</small>` : ''}${other ? `<small class="team">${other}</small>` : ''}</span>
+      <span class="pl"><b class="jel">${esc(pt.id)}</b>${info ? `<small>${esc(info)}</small>` : ''}${pt.kozmu ? `<small class="kozmu">⚡ ${esc(pt.kozmu)}</small>` : ''}${pt.note ? `<small>${esc(pt.note)}</small>` : ''}${s.note ? `<small class="team">📝 ${esc(s.note)}</small>` : ''}${other ? `<small class="team">${other}</small>` : ''}</span>
       <span class="pr">${(m => m ? `<em class="chip new">${{ new: 'ÚJ', moved: 'ÚJ HELY', mod: 'MÓDOSULT' }[m]}</em>` : '')(markOf(p.name, pt.id))}${d != null ? `<em class="chip dist">${d < Math.max(3, fix.acc) ? 'itt vagy' : `${fmtDist(d)} ${compass8(b)}`}</em>` : ''}${s.done ? '<em class="chip ok">✓ KÉSZ</em>' : ''}${c.n ? `<em class="chip">📷 ${c.n}</em>` : ''}${c.unsent ? `<em class="chip warn">⇪ ${c.unsent}</em>` : ''}</span>
     </button></li>`;
   }).join('');
@@ -933,11 +935,12 @@ SCREENS.point = (r, counts) => {
   const mk = markOf(p.name, pt.id);
   return { title: pt.id, sub: p.name, back: true, html: `
     ${mk === 'moved' ? '<p class="msg info">🔔 Az iroda módosította ennek a pontnak a koordinátáját (a nyíl már az új helyre mutat).</p>'
-      : mk === 'mod' ? '<p class="msg info">🔔 Az iroda módosította ennek a pontnak az adatait (típus, mélység vagy megjegyzés).</p>'
+      : mk === 'mod' ? '<p class="msg info">🔔 Az iroda módosította ennek a pontnak az adatait (típus, mélység, közmű vagy megjegyzés).</p>'
       : mk === 'new' ? '<p class="msg info">🔔 Új pont a listában.</p>' : ''}
     ${pt.removed ? '<p class="msg warn">Ezt a pontot az iroda törölte a listából. A még fel nem töltött képei feltöltés után eltűnnek a telefonról.</p>' : ''}
     <div class="card info">
       ${info ? `<p class="big">${esc(info)}</p>` : ''}
+      ${pt.kozmu ? `<p class="kozmu"><b>⚡ Közmű:</b> ${esc(pt.kozmu)}</p>` : ''}
       ${pt.note ? `<p>${esc(pt.note)}</p>` : ''}
       <p class="hint">${pt.y != null ? `Tervezett hely: EOV Y ${fmt0(pt.y)} · X ${fmt0(pt.x)}` : 'Nincs tervezett koordináta'}${pt.field ? ' · terepen felvett pont' : ''}</p>
     </div>
@@ -1062,6 +1065,7 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
       <li><b>Projektek</b>: a csapatod listái maguktól megjelennek, ha van internet. Válaszd ki a projektet, majd a feltárást.</li>
       <li><b>📷 Fotó készítése</b>: a telefon kamerája nyílik meg. A GPS-helyet és az iránytű szerinti tájolást a gomb megnyomásakor rögzíti az app – ezért a gombot már a pont felé fordulva nyomd meg.</li>
       <li>A kép neve pl. <b>F_1500_img001.jpg</b>, a sarkában a feltárás jele. A helyadat a képfájlba is bekerül.</li>
+      <li>Ha az irodai listában közmű-információ van a ponthoz, sárga <b>⚡ Közmű</b> sorban látod – feltárás előtt olvasd el.</li>
       <li>Ha végeztél a ponttal: <b>Megjelölés késznek</b>. A csapattársad is látja; a megjegyzést is.</li>
       <li><b>Feltöltés</b>: a képek maguktól feltöltődnek, amikor van internet. A Feltöltés menüben látod, mi vár még.</li>
     </ol>
@@ -1108,7 +1112,7 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
     <h2>Ha nincs internet</h2>
     <p>Minden a telefonon marad, és később magától feltöltődik. Ne töröld az appot és a böngésző adatait, amíg van feltöltésre váró kép!</p>
     <h2>Lista kézzel</h2>
-    <p>Ha az iroda e-mailben küldi a listát (CSV vagy Excel), a Projektek alján betöltheted. Oszlopok: Jel, Típus, EOV Y, EOV X, Mélység (m), Megjegyzés – csak a Jel kötelező.</p>
+    <p>Ha az iroda e-mailben küldi a listát (CSV vagy Excel), a Projektek alján betöltheted. Oszlopok: Jel, Típus, EOV Y, EOV X, Mélység (m), Közmű, Megjegyzés – csak a Jel kötelező.</p>
   </div>
   <button class="btn secondary" data-act="settings">⚙ Beállítások</button>
   <p class="hint center">TerraSnap v${VERSION}</p>` });
