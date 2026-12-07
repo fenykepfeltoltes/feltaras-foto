@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.4.8';
+const VERSION = '0.5.1';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -537,7 +537,11 @@ async function postJson(body, code = S.settings.code) {
 let syncP = null, syncAgain = false;
 /** Szinkron: jelölések elküldése → képek feltöltése (ha be van kapcsolva) → projektek frissítése. */
 function sync(opts = {}) {
-  if (syncP) { syncAgain = { ...(syncAgain || {}), ...opts }; return syncP; }
+  if (syncP) {
+    // v0.5.1: az új kép nem várja meg a futó kör végét (pl. a projektlista letöltését) – a feltöltés azonnal indul
+    if (opts.upload ?? S.settings.autoUpload) kickUpload();
+    syncAgain = { ...(syncAgain || {}), ...opts }; return syncP;
+  }
   syncP = doSync(opts).finally(() => {
     syncP = null;
     if (syncAgain) { const o = syncAgain; syncAgain = false; sync(o); }
@@ -551,11 +555,11 @@ async function doSync({ upload = S.settings.autoUpload, only = null, manual = fa
   let up = null;
   try {
     await flushQueue();
-    if (upload) up = await uploadPending(only);
+    if (upload) up = await uploadRun(only);
     // A CSV-t és a Haladás lapot a szerver 5 percenként magától írja; a Frissítés gomb azonnal kiíratja.
     if (manual) await postJson({ action: 'finish' });
-    // Fotózás közben (ebben a körben új kép ment fel) a projektlistát legfeljebb 5 percenként kérjük le.
-    const busyShooting = !manual && up && up.done > 0;
+    // Fotózás közben (az utolsó 2 percben kép ment fel) a projektlistát legfeljebb 5 percenként kérjük le.
+    const busyShooting = !manual && Date.now() - lastUpAt < 120e3;
     if (!busyShooting || Date.now() - S.lastFetch > 5 * 60e3) { await fetchProjects(); S.lastFetch = Date.now(); }
     S.lastSync = Date.now(); S.syncErr = up && up.failed ? `${up.failed} kép feltöltése nem sikerült: ${up.lastErr}` : '';
     kvSet('lastSync', S.lastSync);
@@ -575,9 +579,35 @@ async function flushQueue() {
   S.queue = S.queue.filter(q => !sent.has(q.qid));
   await saveQueue();
 }
+/* v0.5.1: egyszerre egy feltöltési kör fut (upRun). Ha közben új kép készül, a futó kör felveszi (upMore),
+   ha pedig épp nincs kör (a szinkron a listát tölti le), a kickUpload azonnal indít egyet. */
+let upRun = null, upMore = false, upWake = null, lastUpAt = 0;
+function uploadRun(only) {
+  if (upRun) { upMore = true; if (upWake) upWake(); return upRun; }
+  upRun = uploadPending(only).finally(() => { upRun = null; });
+  return upRun;
+}
+function kickUpload() {
+  if (!S.settings.code || !navigator.onLine) return;
+  const running = !!upRun;
+  const p = uploadRun();
+  if (running) return; // a futó kör felveszi az új képet
+  p.then(up => { if (up.failed) S.syncErr = `${up.failed} kép feltöltése nem sikerült: ${up.lastErr}`; })
+    .catch(e => { S.syncErr = e.message; if (e.auth) toast(e.message, 5000); refresh(); })
+    .finally(() => { if (!upRun && !syncP) { S.progress = null; showProgress(); } });
+}
+/** A feltöltött kép csempéjén azonnal „✓ fent” jelenik meg (nem csak a szinkron végén). */
+function markUploaded(id) {
+  const img = document.querySelector(`#photos img[data-view="${CSS.escape(String(id))}"]`);
+  const tag = img && img.parentElement.querySelector('.tag');
+  if (tag) { tag.className = 'tag ok'; tag.textContent = '✓ fent'; }
+  const b = document.querySelector('#tabbar [data-tab="upload"] .bdg');
+  if (b) { const n = (parseInt(b.textContent, 10) || 0) - 1; if (n > 0) b.textContent = n; else b.remove(); }
+  if (route.s === 'upload') { clearTimeout(markUploaded.t); markUploaded.t = setTimeout(refresh, 800); }
+}
 async function uploadPending(only) {
-  const list = (await photosAll()).filter(p => !p.uploaded && (!only || p.project === only))
-    .sort((a, b) => a.project.localeCompare(b.project) || a.point.localeCompare(b.point, 'hu', { numeric: true }) || a.seq - b.seq);
+  const cmp = (a, b) => a.project.localeCompare(b.project) || a.point.localeCompare(b.point, 'hu', { numeric: true }) || a.seq - b.seq;
+  const list = [], taken = new Set(), running = new Set();
   let done = 0, failed = 0, lastErr = '', next = 0, fatal = null;
   // Egyszerre legfeljebb UPLOAD_PARALLEL kép megy (a szerver a lassú fájlmentést párhuzamosan végzi).
   const one = async p => {
@@ -588,6 +618,7 @@ async function uploadPending(only) {
         meta: { time: p.time, lat: p.lat, lon: p.lon, acc: p.acc, eovY: p.eovY, eovX: p.eovX, heading: p.heading,
           type: pt.type || '', py: pt.y ?? null, px: pt.x ?? null, depth: pt.depth ?? null, listNote: pt.note || '' } });
       await photoPatch(p.id, { uploaded: true, remoteName: j.name, uploadedAt: new Date().toISOString(), err: '' }); done++;
+      lastUpAt = Date.now(); markUploaded(p.id);
     } catch (e) {
       if (e.net || e.auth) { fatal = fatal || e; return; } // értelmetlen folytatni: a többi szál is leáll
       await photoPatch(p.id, { err: e.message }); failed++; lastErr = e.message;
@@ -595,8 +626,25 @@ async function uploadPending(only) {
     S.progress = { i: done + failed, n: list.length }; showProgress();
   };
   const worker = async () => { while (!fatal && next < list.length) await one(list[next++]); };
-  S.progress = { i: 0, n: list.length }; showProgress();
-  await Promise.all(Array.from({ length: Math.min(UPLOAD_PARALLEL, list.length) }, worker));
+  // a még fel nem töltött képek felvétele a listára, és szabad szálak indítása
+  const fill = async () => {
+    upMore = false;
+    const add = (await photosAll()).filter(p => !p.uploaded && !taken.has(p.id) && (!only || p.project === only)).sort(cmp);
+    add.forEach(p => taken.add(p.id)); list.push(...add);
+    let need = list.length - next; // a még el nem kezdett képek – a futó szálak a sajátjukkal foglaltak
+    while (!fatal && running.size < UPLOAD_PARALLEL && need-- > 0) {
+      const w = worker().finally(() => running.delete(w)); running.add(w);
+    }
+    S.progress = { i: done + failed, n: list.length }; showProgress();
+  };
+  try {
+    await fill();
+    while (running.size || (upMore && !fatal)) {
+      if (upMore && !fatal) { await fill(); continue; }
+      await Promise.race([...running, new Promise(r => { upWake = r; })]);
+      upWake = null;
+    }
+  } finally { upWake = null; }
   if (fatal) throw fatal;
   return { done, failed, lastErr };
 }
