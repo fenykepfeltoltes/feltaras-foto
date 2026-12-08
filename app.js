@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -405,52 +405,89 @@ function download(blob, name) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 20000);
 }
-async function zipPhotos(list, base) {
+/** A készítő monogramja a fájlnevekhez (v0.5.3): „Krekk Zoltán” → „KZ”. */
+function monogram() {
+  return String(S.me?.name || '').normalize('NFD').replace(/[̀-ͯ]/g, '').split(/[\s.\-]+/).filter(Boolean)
+    .map(w => w[0].toUpperCase()).join('');
+}
+/** ZIP-név (v0.5.3): projekt → Tervszám_Projektnév_Monogram, pont → Tervszám_Projektnév_Pont_Monogram. */
+const zipBase = (proj, point) => [proj, point, monogram()].filter(Boolean).join('_');
+async function zipPhotos(list, base, whole) { // whole: projekt/összes ZIP – letöltés + útmutató (v0.5.3)
   if (!list.length) { toast('Nincs kép'); return; }
   busy(true, 'ZIP készítése…');
-  let zip, loose, csv = makeCsv(list);
+  let zip, loose, csv;
   try {
+    csv = makeCsv(list);
     const files = list.map(p => ({ name: `${safeName(p.point)}/${p.remoteName || p.name}`, blob: p.blob }));
     files.push({ name: 'adatok.csv', blob: csv });
-    zip = new File([await makeZip(files)], `${safeName(base)}_${fmtDate(new Date(), '')}.zip`, { type: 'application/zip' });
+    zip = new File([await makeZip(files)], `${safeName(base)}.zip`, { type: 'application/zip' });
     // Androidra: a Chrome ZIP-et nem oszt meg, képet és CSV-t igen – ezért a képek külön fájlokként is mehetnek.
     loose = list.map(p => new File([p.blob], p.remoteName || p.name, { type: 'image/jpeg' }))
       .concat(new File([csv], `${safeName(base)}_adatok.csv`, { type: 'text/csv' }));
-  } finally { busy(false); }
-  zipOffer(zip, loose, list.length);
+  } catch (err) { toast(`A ZIP nem készült el [${err.name}: ${err.message}]`, 9000); return; } // v0.5.3: ne akadjon be a „ZIP készítése…”
+  finally { busy(false); }
+  zipOffer(zip, loose, list.length, whole);
 }
 /** A kész ZIP felkínálása. A megosztást a böngésző csak friss gombnyomásra engedi, a ZIP készítése után ez
  *  már lejárt – ezért egy ablak jön fel a gombokkal.
  *  iPhone: a ZIP megosztható (Mail csatolmány). Android (Chrome): a canShare igent mond a ZIP-re, de a share
  *  „Permission denied”-del elutasítja (v0.4.5 telefonos próba) – ott a képek + CSV mennek külön csatolmányként,
- *  a ZIP pedig a Letöltésekbe menthető. */
+ *  a ZIP pedig a Letöltésekbe menthető.
+ *  v0.5.3: az Android Chrome egy megosztásban legfeljebb 10 fájlt (és kb. 50 MB-ot) enged – fölötte szintén
+ *  „Permission denied”. Ezért a külön csatolmányok legfeljebb 10 fájlos részekben mennek, részenként egy gombbal. */
 const ZIP_MAIL_MB = 20; // e fölött az e-mail jellemzően nem megy át
-function zipOffer(file, loose, n) {
-  const canZip = isIOS && !!navigator.canShare?.({ files: [file] });
-  const canLoose = !canZip && !!navigator.canShare?.({ files: loose });
+const SHARE_MAX_FILES = 10, SHARE_MAX_BYTES = 45 * 1048576;
+function shareChunks(files) {
+  const out = []; let cur = [], bytes = 0;
+  for (const f of files) {
+    if (cur.length && (cur.length >= SHARE_MAX_FILES || bytes + f.size > SHARE_MAX_BYTES)) { out.push(cur); cur = []; bytes = 0; }
+    cur.push(f); bytes += f.size;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+/*  v0.5.3: a projekt (és az összes kép) ZIP-je – whole – Androidon csak letölthető, lépésenkénti útmutatóval, hogy egy
+ *  levélben menjen; iPhone-on is így, ha a ZIP túl nagy a levélhez, egyébként ott egy gombbal megosztható. */
+function zipOffer(file, loose, n, whole) {
   const big = file.size > ZIP_MAIL_MB * 1048576;
+  const canZip = isIOS && !(whole && big) && !!navigator.canShare?.({ files: [file] });
+  const csvFile = loose[loose.length - 1], chunks = canZip || whole ? [] : shareChunks([csvFile, ...loose.slice(0, -1)]); // a CSV az 1. részbe
+  const canLoose = !canZip && !whole && chunks.length && chunks.every(c => !!navigator.canShare?.({ files: c }));
+  const guide = `<ol class="zipsteps"><li>Nyomd meg: <b>⬇ ZIP mentése</b> – a fájl a ${isIOS ? '<b>Fájlok</b> app <b>Letöltések</b>' : '<b>Letöltések</b>'} mappájába kerül.</li>
+    <li>Nyisd meg a levelezőt, írj <b>új levelet</b> (címzett, tárgy).</li>
+    <li>${isIOS ? 'Koppints a levél szövegébe → a billentyűzet feletti sávban a <b>dokumentum / gemkapocs</b> ikon → <b>Letöltések</b>' : '<b>Csatolás</b> (gemkapocs) → <b>Fájlok</b> → <b>Letöltések</b>'} → válaszd ki: <b>${esc(file.name)}</b>.</li>
+    <li>Küldd el a levelet.</li></ol>`;
   let d = $('#dlgZip');
   if (!d) { d = document.createElement('dialog'); d.id = 'dlgZip'; document.body.appendChild(d); }
+  const label = (c, i) => { const k = c.filter(f => f !== csvFile).length;
+    return `📤 Küldés e-mailben${chunks.length > 1 ? ` – ${i + 1}/${chunks.length}. levél` : ''} (${k} kép${c.includes(csvFile) ? ' + CSV' : ''})`; };
   d.innerHTML = `<h2>A ZIP elkészült</h2>
     <p><b>${esc(file.name)}</b><br>${n} kép + adatok.csv · ${fmtMB(file.size)}</p>
     ${big ? `<p class="msg warn">⚠ ${ZIP_MAIL_MB} MB fölött van – e-mailben valószínűleg nem megy át. Jobb, ha a képek feltöltődnek az irodai tárhelyre.</p>` : ''}
     ${canZip ? '<button class="btn" data-z="share">📤 ZIP megosztása (e-mail, …)</button>' : ''}
-    ${canLoose ? `<button class="btn" data-z="loose">📤 Küldés e-mailben (${n} kép + CSV, külön csatolmányként)</button>` : ''}
+    ${canLoose && chunks.length > 1 ? `<p class="hint">Az Android egyszerre legfeljebb ${SHARE_MAX_FILES} fájlt enged csatolni, ezért ${chunks.length} levélben megy. Nyomd meg sorban a gombokat.</p>` : ''}
+    ${canLoose ? chunks.map((c, i) => `<button class="btn" data-z="loose" data-i="${i}">${label(c, i)}</button>`).join('') : ''}
     <button class="btn${canZip || canLoose ? ' secondary' : ''}" data-z="dl">⬇ ZIP mentése a Letöltések mappába</button>
-    ${canZip ? '' : '<p class="hint">A ZIP-et a böngésző nem tudja közvetlenül megosztani. Mentés után a levelezőben: <b>Csatolás → Fájlok → Letöltések</b> → a ZIP fájl.</p>'}
+    ${whole && !canZip ? `<p class="hint"><b>Küldés egy levélben, a ZIP csatolásával:</b></p>${guide}`
+      : `${!canZip && !canLoose ? `<p class="msg warn">Ez a böngésző nem enged fájlt megosztani (${navigator.canShare ? 'a fájltípust elutasította' : 'nincs fájlmegosztás'}). Androidon Chrome-ból telepített appal működik.</p>` : ''}
+    ${canZip ? '' : '<p class="hint">A ZIP-et a böngésző nem tudja közvetlenül megosztani. Mentés után a levelezőben: <b>Csatolás → Fájlok → Letöltések</b> → a ZIP fájl.</p>'}`}
     <button class="btn secondary" data-z="close">Bezárás</button>`;
-  const share = async files => {
-    try { await navigator.share({ files }); d.close(); }
-    catch (err) {
+  const share = async (files, btn) => {
+    try {
+      await navigator.share({ files });
+      if (btn && chunks.length > 1) { btn.classList.add('secondary'); btn.textContent = '✓ ' + btn.textContent.replace(/^📤 /, ''); }
+      else d.close();
+    } catch (err) {
       if (err.name === 'AbortError') return;
-      toast(err.name === 'NotAllowedError' ? 'A telefon ezt nem engedi megosztani – mentsd a ZIP-et a Letöltésekbe, és onnan csatold.'
-        : 'A megosztás nem sikerült: ' + err.message, 6000);
+      // v0.5.3: a pontos hibaszöveg is látszik, hogy a terepi hibabejelentésből kiderüljön az ok
+      toast((err.name === 'NotAllowedError' ? 'A telefon ezt nem engedi megosztani – mentsd a ZIP-et a Letöltésekbe, és onnan csatold.'
+        : 'A megosztás nem sikerült.') + ` [${err.name}: ${err.message}]`, 9000);
     }
   };
   d.onclick = async e => {
-    const z = e.target.closest('[data-z]')?.dataset.z;
+    const b = e.target.closest('[data-z]'), z = b?.dataset.z;
     if (z === 'share') await share([file]);
-    else if (z === 'loose') await share(loose);
+    else if (z === 'loose') await share(chunks[+b.dataset.i], b);
     else if (z === 'dl') { download(file, file.name); toast('A ZIP a Letöltések mappába került', 4000); d.close(); }
     else if (z === 'close') d.close();
   };
@@ -692,15 +729,19 @@ function listDiff(lp, sp) {
   if (lp.source !== 'server') return null;
   const old = new Map(lp.points.filter(p => !p.local && !p.removed).map(p => [p.id, p]));
   const mine = new Set(lp.points.filter(p => p.local).map(p => p.id)); // a saját terepi pontom visszajön a szerverről – nem új
-  const ch = { project: sp.name, isNew: false, added: [], removed: [], moved: [], changed: [] };
+  const ch = { project: sp.name, isNew: false, added: [], removed: [], moved: [], changed: [], fields: {} };
   const far = (a, b) => (a == null) !== (b == null) || (a != null && Math.abs(a - b) > 0.05);
   for (const np of sp.points) {
     const o = old.get(np.id);
     if (!o) { if (!mine.has(np.id)) ch.added.push(np.id); continue; }
     old.delete(np.id);
-    if (far(o.y, np.y) || far(o.x, np.x)) ch.moved.push(np.id);
-    else if ((o.type || '') !== (np.type || '') || (o.depth ?? null) !== (np.depth ?? null) || (o.note || '') !== (np.note || '')
-      || (o.kozmu || '') !== (np.kozmu || '')) ch.changed.push(np.id);
+    // v0.5.3: pontosan mely adatok változtak (a pont képernyőn ezek látszanak és ki vannak emelve)
+    const f = [far(o.y, np.y) || far(o.x, np.x) ? 'EOV' : '', (o.depth ?? null) !== (np.depth ?? null) ? 'mélység' : '',
+      (o.kozmu || '') !== (np.kozmu || '') ? 'közmű' : '', (o.note || '') !== (np.note || '') ? 'megjegyzés' : '',
+      (o.type || '') !== (np.type || '') ? 'típus' : ''].filter(Boolean);
+    if (!f.length) continue;
+    ch.fields[np.id] = f;
+    (f.includes('EOV') ? ch.moved : ch.changed).push(np.id);
   }
   ch.removed = [...old.keys()];
   return ch.added.length || ch.removed.length || ch.moved.length || ch.changed.length ? ch : null;
@@ -711,14 +752,29 @@ async function noteChanges(found) {
   for (const k in S.marks) if (now - S.marks[k].at > MARK_DAYS * 864e5) delete S.marks[k];
   for (const c of found) {
     S.changes.push({ ...c, at: now, seen: false });
-    c.added.forEach(id => { S.marks[c.project + '|' + id] = { k: 'new', at: now }; });
-    c.moved.forEach(id => { S.marks[c.project + '|' + id] = { k: 'moved', at: now }; });
-    c.changed.forEach(id => { S.marks[c.project + '|' + id] = { k: 'mod', at: now }; });
+    c.added.forEach(id => { S.marks[c.project + '|' + id] = { k: 'new', f: [], at: now }; });
+    [...c.moved, ...c.changed].forEach(id => { // a még élő korábbi jelzés mezőit megtartjuk (pl. előbb közmű, aztán EOV)
+      const key = c.project + '|' + id, prev = markInfoKey(key), f = [...new Set([...(prev?.f || []), ...(c.fields?.[id] || [])])];
+      if (prev?.k === 'new') { S.marks[key] = { ...prev, at: now }; return; }
+      S.marks[key] = { k: f.includes('EOV') || c.moved.includes(id) ? 'moved' : 'mod', f, at: now };
+    });
   }
   await kvSet('changes', S.changes); await kvSet('marks', S.marks);
   if (found.length) toast('🔔 Változás a feltáráslistákban – részletek a Projektek oldalon', 4500);
 }
-const markOf = (proj, id) => { const m = S.marks[proj + '|' + id]; return m && Date.now() - m.at < MARK_DAYS * 864e5 ? m.k : ''; };
+const markInfoKey = key => { const m = S.marks[key]; if (!m || Date.now() - m.at >= MARK_DAYS * 864e5) return null;
+  return { k: m.k, at: m.at, f: m.f || (m.k === 'moved' ? ['EOV'] : []) }; }; // régi (v0.5.3 előtti) jelzés: mezők nélkül
+const markInfo = (proj, id) => markInfoKey(proj + '|' + id);
+const markOf = (proj, id) => markInfo(proj, id)?.k || '';
+/** A pont képernyő értesítője: csak a ténylegesen módosult adatok. */
+function markText(m) {
+  if (m.k === 'new') return 'Új pont a listában.';
+  const f = m.f.filter(x => x !== 'EOV' && x !== 'típus');
+  if (m.k === 'moved' && !f.length) return 'Az iroda módosította ennek a pontnak a koordinátáját (EOV) – a nyíl már az új helyre mutat.';
+  if (!m.f.length) return 'Az iroda módosította ennek a pontnak az adatait.';
+  return `Az iroda módosította ennek a pontnak az adatait (${m.f.filter(x => x !== 'típus').join(', ') || 'típus'})`
+    + (m.f.includes('EOV') ? ' – a nyíl már az új helyre mutat.' : '.');
+}
 const unseenChanges = () => S.changes.filter(c => !c.seen);
 /** Az értesítő sáv a Projektek oldal tetején: projektenként mi változott. */
 function changesBox() {
@@ -728,7 +784,7 @@ function changesBox() {
   const lines = list.map(c => {
     if (c.isNew) return `<li><b>Új projekt:</b> ${esc(c.project)} (${c.n} pont)</li>`;
     const parts = [c.added.length && `${c.added.length} új pont (${ids(c.added)})`, c.removed.length && `${c.removed.length} pont törölve (${ids(c.removed)})`,
-      c.moved.length && `új koordináta: ${ids(c.moved)}`, c.changed.length && `módosult adat: ${ids(c.changed)}`].filter(Boolean);
+      c.moved.length && `új EOV: ${ids(c.moved)}`, c.changed.length && `módosult adat: ${ids(c.changed)}`].filter(Boolean);
     return `<li><b>${esc(c.project)}:</b> ${parts.join('; ')}</li>`;
   });
   return `<div class="msg info changes"><p>🔔 Változás a feltáráslistákban</p><ul>${lines.join('')}</ul>
@@ -819,17 +875,19 @@ SCREENS.projects = (r, counts) => {
       <label class="fld">Hozzáférési kód<input id="loginCode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="pl. k7m2-x9qa"></label>
       <button class="btn" data-act="login">Belépés</button>
     </div>
-    <p class="hint">Internet nélkül is dolgozhatsz: a feltáráslista kézzel is betölthető (CSV vagy Excel).</p>
-    <button class="btn secondary" data-act="import">Lista betöltése kézzel</button>
+    ${SHOW_IMPORT ? `<p class="hint">Internet nélkül is dolgozhatsz: a feltáráslista kézzel is betölthető (CSV vagy Excel).</p>
+    <button class="btn secondary" data-act="import">Lista betöltése kézzel</button>` : ''}
     ${S.projects.length ? projectCards(counts) : ''}` };
   const me = S.me;
   return { title: 'Projektek', sub: me ? me.name : '', html: `
     ${me?.warning ? `<p class="msg bad">${esc(me.warning)}</p>` : ''}
     ${changesBox()}
     ${syncLine()}
-    ${S.projects.length ? projectCards(counts) : `<div class="card empty"><p><b>Nincs projekted.</b></p><p class="hint">Az iroda a Projektek lapon osztja ki a listákat a csapatodnak. Ha nincs internet, a listát kézzel is betöltheted.</p></div>`}
-    <button class="btn secondary" data-act="import">Lista betöltése kézzel (CSV / Excel)</button>` };
+    ${S.projects.length ? projectCards(counts) : `<div class="card empty"><p><b>Nincs projekted.</b></p><p class="hint">Az iroda a Projektek lapon osztja ki a listákat a csapatodnak.${SHOW_IMPORT ? ' Ha nincs internet, a listát kézzel is betöltheted.' : ''}</p></div>`}
+    ${SHOW_IMPORT ? '<button class="btn secondary" data-act="import">Lista betöltése kézzel (CSV / Excel)</button>' : ''}` };
 };
+/** v0.5.3: a kézi listabetöltés (CSV / Excel) rejtve – a kód megmaradt, true-ra állítva visszajön (gombok + súgó). */
+const SHOW_IMPORT = false;
 function syncLine() {
   const t = S.lastSync ? `Frissítve: ${fmtWhen(new Date(S.lastSync).toISOString())}` : 'Még nem volt frissítés';
   return `<div class="syncline"><span>${navigator.onLine ? '' : '<b>Nincs internet</b> · '}${t}${S.queue.length ? ` · ${S.queue.length} jelölés vár` : ''}</span>
@@ -884,23 +942,21 @@ SCREENS.project = (r, counts) => {
     <div class="seg">${[['all', 'Mind'], ['todo', 'Hátravan'], ['done', 'Kész']].map(([k, l]) => `<button data-act="filter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <div class="seg">${[['id', 'Jel szerint'], ['near', '📍 Legközelebb']].map(([k, l]) => `<button data-act="sort" data-o="${k}" class="${S.settings.sort === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <ul id="plist" class="plist">${pointRows(p, counts)}</ul>
-    <div id="galBtn"></div>
-    ${p.source === 'manual' ? '<button class="btn danger" data-act="remove-project">Projekt eltávolítása a telefonról</button>' : ''}`,
-    after: async () => {
-      const list = (await photosOfProject(p.name)).sort((a, b) => a.point.localeCompare(b.point, 'hu', { numeric: true }) || a.seq - b.seq);
-      galleryButton(list, 'A projekt');
-    } };
+    ${p.source === 'manual' ? '<button class="btn danger" data-act="remove-project">Projekt eltávolítása a telefonról</button>' : ''}` };
+  // v0.5.3: a projekt szintű galéria-gomb kikerült (a pont képernyő alján van, a ZIP-küldéssel együtt)
 };
-/** A galéria-gomb; a képlista előre betöltve, mert az iPhone a Megosztás lapot csak közvetlen gombnyomásra nyitja meg. */
+/** A pont alján: galéria-mentés + ZIP e-mailben; a képlista előre betöltve, mert az iPhone a Megosztás lapot csak
+ *  közvetlen gombnyomásra nyitja meg. */
 let galList = [];
 function galleryButton(list, what) {
   const g = $('#galBtn');
   if (!g) return;
   galList = list;
   const news = list.filter(x => !x.gallery).length;
-  g.innerHTML = !list.length ? '' : news
+  g.innerHTML = !list.length ? '' : (news
     ? `<button class="btn secondary" data-act="gallery-save">🖼 Mentés a telefon galériájába (${news} új kép)</button>`
-    : `<button class="btn small secondary" data-act="gallery-save" data-all="1">🖼 ${what} képei a galériában ✓ – újra mentés</button>`;
+    : `<button class="btn small secondary" data-act="gallery-save" data-all="1">🖼 ${what} képei a galériában ✓ – újra mentés</button>`)
+    + `<button class="btn small secondary" data-act="zip-point">📤 Küldés e-mailben / ZIP (${list.length} kép)</button>`;
 }
 /** Távolság szerinti rendezésnél (v0.4.7) a saját GPS-helytől mért távolság és égtáj; koordináta nélküli pont a végére. */
 const nearSort = () => S.settings.sort === 'near';
@@ -921,7 +977,7 @@ function pointRows(p, counts) {
     const other = s.lastBy && s.lastBy !== me ? `${esc(s.lastBy)}: ${s.photos} kép · ${fmtWhen(s.lastAt)}` : s.photos ? `${s.photos} kép a szerveren` : '';
     return `<li><button class="prow ${s.done ? 'isdone' : ''}" data-act="open-point" data-id="${esc(pt.id)}">
       <span class="pl"><b class="jel">${esc(pt.id)}</b>${info ? `<small>${esc(info)}</small>` : ''}${pt.kozmu ? `<small class="kozmu">⚡ ${esc(pt.kozmu)}</small>` : ''}${pt.note ? `<small>${esc(pt.note)}</small>` : ''}${s.note ? `<small class="team">📝 ${esc(s.note)}</small>` : ''}${other ? `<small class="team">${other}</small>` : ''}</span>
-      <span class="pr">${(m => m ? `<em class="chip new">${{ new: 'ÚJ', moved: 'ÚJ HELY', mod: 'MÓDOSULT' }[m]}</em>` : '')(markOf(p.name, pt.id))}${d != null ? `<em class="chip dist">${d < Math.max(3, fix.acc) ? 'itt vagy' : `${fmtDist(d)} ${compass8(b)}`}</em>` : ''}${s.done ? '<em class="chip ok">✓ KÉSZ</em>' : ''}${c.n ? `<em class="chip">📷 ${c.n}</em>` : ''}${c.unsent ? `<em class="chip warn">⇪ ${c.unsent}</em>` : ''}</span>
+      <span class="pr">${(m => m ? `<em class="chip new">${{ new: 'ÚJ', moved: 'ÚJ EOV', mod: 'MÓDOSULT' }[m]}</em>` : '')(markOf(p.name, pt.id))}${d != null ? `<em class="chip dist">${d < Math.max(3, fix.acc) ? 'itt vagy' : `${fmtDist(d)} ${compass8(b)}`}</em>` : ''}${s.done ? '<em class="chip ok">✓ KÉSZ</em>' : ''}${c.n ? `<em class="chip">📷 ${c.n}</em>` : ''}${c.unsent ? `<em class="chip warn">⇪ ${c.unsent}</em>` : ''}</span>
     </button></li>`;
   }).join('');
 }
@@ -930,19 +986,18 @@ SCREENS.point = (r, counts) => {
   const p = findProject(r.p), pt = p?.points.find(x => x.id === r.id);
   if (!pt) return SCREENS.project(r, counts);
   const s = pstat(p, pt.id), me = S.me?.name;
-  const info = [pt.type, pt.depth != null ? `tervezett mélység ${String(pt.depth).replace('.', ',')} m` : ''].filter(Boolean).join(' · ');
-  const team = s.photos ? `A szerveren <b>${s.photos} kép</b>${s.lastBy ? ` · utoljára ${esc(s.lastBy === me ? 'te' : s.lastBy)}, ${fmtWhen(s.lastAt)}` : ''}` : 'A szerveren még nincs kép erről a pontról.';
-  const mk = markOf(p.name, pt.id);
-  return { title: pt.id, sub: p.name, back: true, html: `
-    ${mk === 'moved' ? '<p class="msg info">🔔 Az iroda módosította ennek a pontnak a koordinátáját (a nyíl már az új helyre mutat).</p>'
-      : mk === 'mod' ? '<p class="msg info">🔔 Az iroda módosította ennek a pontnak az adatait (típus, mélység, közmű vagy megjegyzés).</p>'
-      : mk === 'new' ? '<p class="msg info">🔔 Új pont a listában.</p>' : ''}
+  const team = s.photos ? `A szerveren <b>${s.photos} kép</b> van erről a pontról.` : 'A szerveren még nincs kép erről a pontról.';
+  const mk = markInfo(p.name, pt.id), ch = f => mk && mk.f.includes(f) ? ' chg' : ''; // v0.5.3: a módosult adat kiemelve
+  const done = p.points.filter(x => pstat(p, x.id).done).length;
+  const depth = pt.depth != null ? `<span class="${ch('mélység').trim()}">Mélység ${String(pt.depth).replace('.', ',')} m</span>` : '';
+  return { title: p.name, sub: `${done} / ${p.points.length} pont kész`, back: true, html: `
+    ${mk ? `<p class="msg info">🔔 ${esc(markText(mk))}</p>` : ''}
     ${pt.removed ? '<p class="msg warn">Ezt a pontot az iroda törölte a listából. A még fel nem töltött képei feltöltés után eltűnnek a telefonról.</p>' : ''}
     <div class="card info">
-      ${info ? `<p class="big">${esc(info)}</p>` : ''}
-      ${pt.kozmu ? `<p class="kozmu"><b>⚡ Közmű:</b> ${esc(pt.kozmu)}</p>` : ''}
-      ${pt.note ? `<p>${esc(pt.note)}</p>` : ''}
-      <p class="hint">${pt.y != null ? `Tervezett hely: EOV Y ${fmt0(pt.y)} · X ${fmt0(pt.x)}` : 'Nincs tervezett koordináta'}${pt.field ? ' · terepen felvett pont' : ''}</p>
+      <p class="ptline"><b>${esc(pt.id)}</b>${pt.type ? ` <span>${esc(pt.type)}</span>` : ''}${depth ? ` · ${depth}` : ''}</p>
+      <p class="eov${ch('EOV')}">${pt.y != null ? `EOV Y ${fmt0(pt.y)} · EOV X ${fmt0(pt.x)}` : 'Nincs koordináta'}${pt.field ? ' · terepen felvett pont' : ''}</p>
+      <p class="kozmu${pt.kozmu ? '' : ' none'}${ch('közmű')}"><b>⚡ Közmű:</b> ${pt.kozmu ? esc(pt.kozmu) : 'nincs'}</p>
+      ${pt.note ? `<p class="note${ch('megjegyzés')}">${esc(pt.note)}</p>` : ''}
     </div>
     ${pt.y != null ? `<div class="card navcard">
       <svg id="navArrow" class="navarrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1l8.5 10H15v12H9V11H3.5z"/></svg>
@@ -955,15 +1010,15 @@ SCREENS.point = (r, counts) => {
        <button class="btn secondary" data-act="gallery">Kép választása a galériából</button>
        (az ACT.gallery és az #inGallery input megmaradt). */ ''}
     <div id="photos" class="grid"></div>
-    <div id="galBtn"></div>
     <div class="card">
       <p class="hint">${team}</p>
-      <button class="btn ${s.done ? 'okbtn' : 'secondary'}" data-act="toggle-done">${s.done ? '✓ KÉSZ' : 'Megjelölés késznek'}</button>
-      ${s.done ? `<p class="hint">Kész: ${esc(s.doneBy === me ? 'te' : s.doneBy || '')}, ${fmtWhen(s.doneAt)}${s.pending ? ' · még nincs elküldve' : ''} — koppints a gombra a visszavonáshoz.</p>` : ''}
-      <label class="fld">Megjegyzés (a csapat is látja)<textarea id="ptNote" rows="3">${esc(s.note || '')}</textarea></label>
+      <label class="fld">Megjegyzés<textarea id="ptNote" rows="3">${esc(s.note || '')}</textarea></label>
       ${s.note && s.noteBy ? `<p class="hint">Utoljára: ${esc(s.noteBy === me ? 'te' : s.noteBy)}, ${fmtWhen(s.noteAt)}</p>` : ''}
       <button class="btn secondary" data-act="save-note">Megjegyzés mentése</button>
-    </div>`,
+      <button class="btn ${s.done ? 'okbtn' : 'secondary'}" data-act="toggle-done">${s.done ? '✓ KÉSZ' : 'Megjelölés késznek'}</button>
+      ${s.done ? `<p class="hint">Kész: ${esc(s.doneBy === me ? 'te' : s.doneBy || '')}, ${fmtWhen(s.doneAt)}${s.pending ? ' · még nincs elküldve' : ''} — koppints a gombra a visszavonáshoz.</p>` : ''}
+    </div>
+    <div id="galBtn"></div>`,
     after: () => renderPhotos(p, pt) };
 };
 async function renderPhotos(p, pt) {
@@ -988,7 +1043,7 @@ function updateNav(pt, fix) {
   const brg = (Math.atan2(pt.y - eov.y, pt.x - eov.x) * 180 / Math.PI + 360) % 360, h = Compass.current();
   const acc = Math.round(fix.acc), here = d < Math.max(3, fix.acc);
   dist.textContent = here ? 'A ponton vagy' : `${fmtDist(d)}, ${compass8(brg)}`;
-  sub.textContent = `GPS ±${acc} m${fix.acc > 20 ? ' – pontatlan' : ''}${!here && h == null ? ' · a nyílhoz iránytű kell' : ''}`;
+  sub.textContent = `GPS ±${acc} m${fix.acc > 20 ? ' – pontatlan' : ''}${!here && h == null ? ' · nincs iránytű' : ''}`;
   sub.className = fix.acc > 20 ? 'warn' : '';
   a.classList.toggle('off', here || h == null);
   a.classList.toggle('here', here);
@@ -1017,7 +1072,7 @@ function liveUpdate() {
   }
   if (c && route.s === 'point') { // a saját hely EOV-ban (v0.4.5-től a tájolás-sor helyett); iPhone-on az iránytű engedélye
     const fix = freshFix(), e = fix && EOV(fix.lat, fix.lon);
-    const html = (e ? `<span class="pos">Saját hely (EOV): <b>Y ${fmt0(e.y)} · X ${fmt0(e.x)}</b> <small>±${Math.round(fix.acc)} m</small></span>` : '')
+    const html = (e ? `<span class="pos">Saját hely (EOV): <b>Y ${fmt0(e.y)} · X ${fmt0(e.x)}</b></span>` : '') // a pontosság a nyíl alatt látszik
       + (Compass.needsPermission ? '<button class="btn small secondary" data-act="compass">🧭 Iránytű bekapcsolása</button>' : '');
     if (c._h !== html) { c._h = html; c.innerHTML = html; } // csak változáskor, hogy a gomb kattintható maradjon
     c.className = 'gps' + (fix && fix.acc > 20 ? ' warn' : e ? ' good' : '');
@@ -1052,10 +1107,10 @@ SCREENS.upload = (r, counts) => {
       ${b.unsent ? `<p><b>${b.unsent} kép vár</b> · ${fmtMB(b.bytes)} · összesen ${b.n} kép</p><p class="hint">${esc(b.pts.join(' · '))}</p>
         <button class="btn" data-act="upload-proj" data-p="${esc(name)}">Feltöltés</button>`
         : `<p class="ok">✓ mind a ${b.n} kép fent van</p>`}
-      <button class="btn small secondary" data-act="zip-project" data-p="${esc(name)}">ZIP – küldés e-mailben / mentés</button>
+      <button class="btn small secondary" data-act="zip-project" data-p="${esc(name)}">ZIP letöltése (e-mailhez)</button>
     </li>`; }).join('')}</ul>
     <p class="hint">A képek automatikusan feltöltődnek, amikor van internet. Ha sokáig nincs térerő, a ZIP-pel a projekt képei
-      (és az adatok.csv) egy fájlban elküldhetők vagy a Letöltések mappába menthetők.</p>` };
+      (és az adatok.csv) egy ZIP fájlba menthetők, és egy levélben elküldhetők.</p>` };
 };
 
 SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
@@ -1079,15 +1134,21 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
       a régóta nem használt app adatait.</p>
     <h2>Hol vannak a képek?</h2>
     <p>Az app a saját tárhelyén őrzi a képeket, nem a Fotók / Galéria alkalmazásban. Feltöltés után az iroda tárhelyén is
-      megvannak. Ha a telefon galériájába is kellenek: a feltárás (vagy a projekt) képernyőn
+      megvannak. Ha a telefon galériájába is kellenek: a feltárás képernyő alján
       <b>🖼 Mentés a telefon galériájába</b>. iPhone-on a Megosztás lap nyílik meg: válaszd a <b>Képek mentése</b>
       (Mentés a Fotókba) lehetőséget. Androidon a képek letöltődnek, és a Galéria <b>Download</b> albumában jelennek meg.
       Webes app ezt magától nem teheti meg, csak gombnyomásra.</p>
     <h2>Képek küldése e-mailben (ZIP)</h2>
-    <p>Feltöltés menü → a projektnél <b>ZIP – küldés e-mailben / mentés</b>. A projekt összes képe és az adatok.csv egy
-      ZIP fájlba kerül. iPhone-on a <b>📤 Megosztás</b> gombbal rögtön a Mail (vagy más app) nyílik a csatolt fájllal.
-      Androidon a <b>📤 Küldés e-mailben</b> gomb a képeket és a CSV-t külön csatolmányként adja a levelezőnek (ZIP-et az Android böngésző nem oszt meg); a ZIP a <b>Letöltések</b> mappába menthető, onnan a levelezőben: Csatolás → Fájlok → Letöltések.
-      20 MB fölött az e-mail általában nem megy át – ilyenkor inkább a feltöltést használd.</p>
+    <p>A képek és az adatok.csv egy ZIP fájlba kerülnek (neve: Tervszám_Projekt[_Feltárás]_monogram).</p>
+    <p><b>Egy feltárás képei:</b> a feltárás képernyő alján <b>📤 Küldés e-mailben / ZIP</b>. iPhone-on a
+      <b>📤 ZIP megosztása</b> gombbal rögtön a Mail (vagy más app) nyílik a csatolt ZIP-pel. Androidon a
+      <b>📤 Küldés e-mailben</b> gomb a képeket és a CSV-t külön csatolmányként adja a levelezőnek (ZIP-et az Android
+      böngésző nem oszt meg). Az Android egyszerre legfeljebb 10 fájlt enged: több kép esetén több levél megy, nyomd meg
+      sorban a gombokat.</p>
+    <p><b>A projekt összes képe:</b> Feltöltés menü → a projektnél <b>ZIP letöltése (e-mailhez)</b>. A ZIP a
+      <b>Letöltések</b> mappába kerül, és egy levélben, csatolmányként küldhető: a levelezőben Csatolás → Fájlok →
+      Letöltések → a ZIP fájl (az ablak lépésenként leírja). iPhone-on, ha a ZIP nem túl nagy, a Megosztás gomb is ott van.</p>
+    <p>20 MB fölött az e-mail általában nem megy át – ilyenkor inkább a feltöltést használd.</p>
     <h2>Új feltárás a terepen</h2>
     <p>A projekt listájának tetején, a kereső mellett: <b>＋ Új</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
     <h2>Ha az iroda módosítja a listát</h2>
@@ -1106,13 +1167,15 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
     <p><b>Nyíl a ponthoz:</b> a feltárás képernyőn a zöld nyíl a tervezett pont felé mutat, mellette a távolság és az
       égtáj. Tartsd a telefont magad előtt (vízszintesen vagy függőlegesen), és fordulj arra, amerre a nyíl mutat.
       Ha a GPS pontosságán belül vagy, zöld „A ponton vagy” felirat jelenik meg. A nyíl a GPS pontossága miatt
-      néhány méteren belül már bizonytalan. Alatta a saját helyed látszik EOV-ban, a GPS pontosságával.</p>
+      néhány méteren belül már bizonytalan. A nyíl alatt a GPS pontossága, lejjebb a saját helyed látszik EOV-ban.</p>
+    <p><b>Tájolás a képen:</b> az, amerre a kamera (a telefon hátulja) nézett a fotó gomb megnyomásakor – pl. „ÉK felé (45°)”.
+      A képre koppintva látszik, a fotók adatai (adatok.csv) is tartalmazzák.</p>
     <p>A tájolás pontossága kb. ±10–20°. Fém (autó, fúrógép, vasbeton, csövek) a közelben elronthatja: lépj el tőle pár métert.
       iPhone-on egyszer engedélyezni kell: a feltárás képernyőn <b>🧭 Iránytű bekapcsolása</b>.</p>
     <h2>Ha nincs internet</h2>
     <p>Minden a telefonon marad, és később magától feltöltődik. Ne töröld az appot és a böngésző adatait, amíg van feltöltésre váró kép!</p>
-    <h2>Lista kézzel</h2>
-    <p>Ha az iroda e-mailben küldi a listát (CSV vagy Excel), a Projektek alján betöltheted. Oszlopok: Jel, Típus, EOV Y, EOV X, Mélység (m), Közmű, Megjegyzés – csak a Jel kötelező.</p>
+    ${SHOW_IMPORT ? `<h2>Lista kézzel</h2>
+    <p>Ha az iroda e-mailben küldi a listát (CSV vagy Excel), a Projektek alján betöltheted. Oszlopok: Jel, Típus, EOV Y, EOV X, Mélység (m), Közmű, Megjegyzés – csak a Jel kötelező.</p>` : ''}
   </div>
   <button class="btn secondary" data-act="settings">⚙ Beállítások</button>
   <p class="hint center">TerraSnap v${VERSION}</p>` });
@@ -1210,8 +1273,9 @@ const ACT = {
     go({ s: 'projects' }, false);
   },
   'gallery-save': el => saveToGallery(el.dataset.all ? galList : galList.filter(x => !x.gallery)), // nincs await előtte (iPhone)
-  'zip-project': async el => zipPhotos(await photosOfProject(el.dataset.p), el.dataset.p),
-  'zip-all': async () => zipPhotos(await photosAll(), 'feltaras_fotok'),
+  'zip-project': async el => zipPhotos(await photosOfProject(el.dataset.p), zipBase(el.dataset.p), true),
+  'zip-point': async () => zipPhotos(galList, zipBase(curProject().name, curPoint().id)),
+  'zip-all': async () => zipPhotos(await photosAll(), zipBase('TerraSnap_osszes'), true),
   'upload-all': () => sync({ upload: true, manual: true }),
   'upload-proj': el => sync({ upload: true, only: el.dataset.p, manual: true }),
   'ping': async () => {
@@ -1333,7 +1397,8 @@ async function openViewer(id) {
   const p = (await photosAll()).find(x => x.id === id); if (!p) return;
   const v = $('#viewer'), u = URL.createObjectURL(p.blob);
   v.querySelector('img').src = u;
-  v.querySelector('p').textContent = `${p.remoteName || p.name} · ${p.w}×${p.h} px · ${Math.round(p.blob.size / 1024)} kB${p.dist != null ? ` · ${Math.round(p.dist)} m a tervezett ponttól` : ''}${p.heading != null ? ` · tájolás ${p.heading}° ${compass8(p.heading)}` : ''} — koppints a bezáráshoz`;
+  // v0.5.3: px/kB kivéve; a tájolás = amerre a kamera (a telefon hátulja) nézett az exponáláskor
+  v.querySelector('p').innerHTML = `${esc(p.remoteName || p.name)}${p.dist != null ? ` · ${Math.round(p.dist)} m a tervezett ponttól` : ''}${p.heading != null ? ` · a kamera ${compass8(p.heading)} felé nézett (${p.heading}°)` : ''}<br><u>koppints a bezáráshoz</u>`;
   v.hidden = false; v.onclick = () => { v.hidden = true; URL.revokeObjectURL(u); };
 }
 

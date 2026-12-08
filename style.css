@@ -100,6 +100,18 @@ textarea{resize:vertical}
 .pl small.team{color:var(--brand);font-weight:600}
 .pl small.kozmu{color:var(--warn);font-weight:600}
 .card.info .kozmu{background:var(--warn-bg);color:var(--warn);border-radius:8px;padding:6px 10px;margin:6px 0}
+/* v0.5.3: pont fejléc-kártya: jel (félkövér) + típus + mélység egy sorban, alatta EOV, közmű, megjegyzés */
+.card.info .ptline{font-size:clamp(16px,5vw,21px);line-height:1.25;margin:0 0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card.info .ptline b{font-weight:800}
+.card.info .ptline span{font-weight:400}
+.card.info .eov{margin:0 0 4px;font-size:var(--fs-small);color:var(--muted);font-weight:600}
+.card.info .kozmu.none{background:transparent;color:var(--muted);padding:2px 0;font-weight:400}
+.card.info .note{margin:4px 0 0}
+/* a módosult adat kiemelése (az iroda változtatta) */
+.card.info .chg{background:var(--info-bg)!important;color:var(--info-ink)!important;font-weight:700;border-radius:6px;padding:2px 6px;
+  box-shadow:0 0 0 2px var(--info-ink)}
+.card.info .chg::after{content:" ● új";font-size:12px;font-weight:800}
+.card.info p.chg{padding:4px 8px}
 .jel{font-size:var(--fs-big);font-weight:800}
 .pr{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
 
@@ -113,7 +125,7 @@ textarea{resize:vertical}
 .navarrow.here{fill:var(--ok)}
 .navtxt{display:flex;flex-direction:column;min-width:0}
 .navtxt b{font-size:30px;line-height:1.15}
-.navtxt small{font-size:var(--fs-small);color:var(--muted);font-weight:600}
+.navtxt small{font-size:clamp(12px,3.6vw,var(--fs-small));color:var(--muted);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .navtxt small.warn{color:var(--warn)}
 .gps.good{border-color:var(--ok);color:var(--ok)}.gps.warn{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 .gps .btn{margin:0}
@@ -123,6 +135,7 @@ textarea{resize:vertical}
 .msg.info{background:var(--info-bg);color:var(--info-ink)}.changes p{margin:0 0 6px}.changes ul{margin:0 0 4px;padding-left:20px;font-weight:400;color:var(--ink)}.changes li{margin:3px 0}
 .gps .pos{display:block}.gps .pos+.btn{margin-top:8px}
 #dlgZip h2{margin:0 0 8px}#dlgZip .btn{margin-top:8px}
+#dlgZip .zipsteps{margin:4px 0 8px;padding-left:22px;font-size:var(--fs-small);line-height:1.45}#dlgZip .zipsteps li{margin:3px 0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px;margin:12px 0}
 .ph{position:relative;background:var(--card);border:var(--border) solid var(--line-soft);border-radius:10px;overflow:hidden}
 .ph img{display:block;width:100%;aspect-ratio:1;object-fit:cover;cursor:pointer}
@@ -154,6 +167,7 @@ dialog label input,dialog label textarea{margin-top:4px}
 #viewer{position:fixed;inset:0;z-index:20;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center}
 #viewer img{max-width:100%;max-height:88vh}
 #viewer p{color:#eee;font-size:14px;margin:6px;text-align:center}
+#viewer p u{text-decoration-thickness:2px;text-underline-offset:3px}
 #busy{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center}
 #busy div{background:var(--card);padding:20px 28px;border-radius:12px;font-weight:700;font-size:var(--fs-big)}
 #toast{position:fixed;left:50%;bottom:calc(var(--tabbar-h) + 16px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#111;color:#fff;padding:12px 18px;border-radius:24px;font-size:var(--fs-small);font-weight:600;opacity:0;transition:opacity .3s;pointer-events:none;z-index:40;max-width:90vw;text-align:center}
