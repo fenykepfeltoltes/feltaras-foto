@@ -3,9 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- v0.5.4: tartalombiztonsági szabály (CSP) – csak a saját fájlok futhatnak, adat csak a Google-szkriptnek mehet -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'">
+<meta name="referrer" content="no-referrer">
 <title>TerraSnap</title>
 <meta name="theme-color" content="#0b3b20">
-<script>/* téma már betöltéskor (villanás nélkül); az app a Beállításokban írja */try{document.documentElement.dataset.theme=localStorage.getItem('ts-theme')||'light'}catch(e){document.documentElement.dataset.theme='light'}</script>
+<script src="theme.js"></script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -42,6 +45,17 @@
     <p id="newGps" class="gps"></p>
     <label>Megjegyzés<textarea id="newNote" rows="2"></textarea></label>
     <div class="actions"><button value="cancel" formnovalidate class="btn secondary">Mégse</button><button id="btnNewOk" value="ok" class="btn">Felvétel</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlgSzemle">
+  <form method="dialog" id="frmSzemle">
+    <h2>Gyors szemle</h2>
+    <p class="hint">Helyszíni szemle tervszám nélkül. A dátum, az idő, a GPS-hely és a neved magától kitöltődik.</p>
+    <label>Helyszín neve (kötelező)<input id="szHely" type="text" autocomplete="off" maxlength="60" required placeholder="pl. Győr, Ipari út 12."></label>
+    <label>Megjegyzés<textarea id="szNote" rows="3"></textarea></label>
+    <p id="szGps" class="gps"></p>
+    <div class="actions"><button value="cancel" formnovalidate class="btn secondary">Mégse</button><button id="btnSzOk" value="ok" class="btn">Szemle indítása</button></div>
   </form>
 </dialog>
 

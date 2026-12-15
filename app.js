@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.5.3';
+const VERSION = '0.5.4';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -364,6 +364,10 @@ async function addExif(blob, fix, date, desc, heading) {
 const CSV_HEAD = ['kep_neve', 'feltaras_jele', 'tipus', 'datum', 'ido', 'szelesseg_WGS84', 'hosszusag_WGS84', 'EOV_Y', 'EOV_X',
   'GPS_pontossag_m', 'tajolas_fok', 'tajolas_egtaj', 'tavolsag_tervezett_ponttol_m', 'irany_a_ponttol', 'pont_fele_nezett',
   'tervezett_EOV_Y', 'tervezett_EOV_X', 'tervezett_melyseg_m', 'kozmu_lista', 'megjegyzes_lista', 'megjegyzes_terepi', 'kesz', 'meret_kB', 'feltoltve'];
+/** v0.5.4 képletvédelem: =, +, @ vagy „-betű” kezdetű szöveg elé aposztróf, hogy az Excel ne képletként nyissa meg. */
+const csvSafe = v => /^-/.test(v) ? (/^-\s*\d+([.,]\d+)?\s*$/.test(v) ? v : "'" + v) : /^[=+@\t\r"]/.test(v) ? "'" + v : v;
+/** Egy CSV-mező: képletvédelem + idézőjelek közé (a belső " → ""). */
+const csvField = v => '"' + csvSafe(String(v ?? '').replace(/[\r\n\t]+/g, ' ')).replace(/"/g, '""') + '"';
 function makeCsv(photos) {
   const dec = (v, n) => v == null ? '' : Number(v).toFixed(n).replace('.', ',');
   const lines = photos.map(p => {
@@ -372,7 +376,7 @@ function makeCsv(photos) {
     return [p.remoteName || p.name, p.point, pt.type || '', fmtDate(t), fmtTime(t), dec(p.lat, 7), dec(p.lon, 7), dec(p.eovY, 2), dec(p.eovX, 2),
       dec(p.acc, 1), p.heading == null ? '' : p.heading, p.heading == null ? '' : compass8(p.heading), dec(d.dist, 1), d.from, d.facing,
       dec(pt.y, 2), dec(pt.x, 2), dec(pt.depth, 1), pt.kozmu || '', pt.note || '', s.note || '', s.done ? 'igen' : 'nem',
-      Math.round(p.blob.size / 1024), p.uploaded ? 'igen' : 'nem'].map(v => String(v ?? '').replace(/[;\r\n]+/g, ' ')).join(';');
+      Math.round(p.blob.size / 1024), p.uploaded ? 'igen' : 'nem'].map(csvField).join(';');
   });
   return new Blob(['﻿' + CSV_HEAD.join(';') + '\r\n' + lines.join('\r\n') + '\r\n'], { type: 'text/csv' });
 }
@@ -513,7 +517,8 @@ async function saveToGallery(list) {
 
 // ================= Állapot =================
 const S = {
-  settings: { maxPx: 2048, targetKB: 500, watermark: true, autoUpload: true, code: '', uploadUrl: '', sort: 'id', theme: 'light' },
+  settings: { maxPx: 2048, targetKB: 500, watermark: true, autoUpload: true, code: '', sort: 'id', theme: 'light' },
+  authBad: false, // v0.5.4: a szerver elutasította a kódot – automatikusan nem próbálkozik újra, csak gombnyomásra
   projects: [],   // { name, tervszam, munka, source: 'server'|'manual', closed, team, error, points:[...], status:{jel:{...}} }
   queue: [],      // szerverre váró jelölések: { qid, project, tervszam, munka, point, kind: 'done'|'note'|'newpoint', value, data, at }
   me: null,       // { name, team }
@@ -538,8 +543,9 @@ function applyLocal(proj, q) {
 }
 async function enqueue(proj, point, kind, value, data) {
   const q = { qid: newUuid(), project: proj.name, tervszam: proj.tervszam || '', munka: proj.munka || '', point, kind, value, data, at: new Date().toISOString() };
+  if (proj.szemle) q.szemle = proj.szemle; // v0.5.4: a szerver a szemle mappájába teszi
   // ugyanarra a pontra és fajtára csak a legutóbbi jelölés marad
-  if (kind !== 'newpoint') S.queue = S.queue.filter(x => !(x.project === q.project && x.point === point && x.kind === kind));
+  if (kind !== 'newpoint' && kind !== 'szemle') S.queue = S.queue.filter(x => !(x.project === q.project && x.point === point && x.kind === kind));
   S.queue.push(q); applyLocal(proj, q);
   await saveQueue(); await saveProjects();
   sync();
@@ -555,7 +561,8 @@ async function photoCounts() {
 }
 
 // ================= Hálózat, szinkron =================
-const uploadUrl = () => S.settings.uploadUrl || APP_CONFIG.uploadUrl;
+// v0.5.4: a feltöltési cím rögzített (a Beállításokból kikerült; egy korábban tárolt egyéni címet az app figyelmen kívül hagy)
+const uploadUrl = () => APP_CONFIG.uploadUrl;
 function newUuid() {
   if (crypto.randomUUID) return crypto.randomUUID();
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
@@ -567,8 +574,12 @@ async function postJson(body, code = S.settings.code) {
   try { r = await fetch(uploadUrl(), { method: 'POST', body: JSON.stringify({ ...body, code }) }); } // text/plain: nincs CORS-előkérés
   catch { throw err('Nem érhető el a szerver (nincs internet?).', 'net'); }
   if (!r.ok) throw err(`Szerverhiba (${r.status})`, 'net');
-  let j; try { j = await r.json(); } catch { throw err('Érvénytelen válasz a szervertől – ellenőrizd a feltöltési címet.', 'net'); }
-  if (!j.ok) throw err(j.error || 'Ismeretlen hiba', j.auth ? 'auth' : null);
+  let j; try { j = await r.json(); } catch { throw err('Érvénytelen válasz a szervertől – próbáld újra később.', 'net'); }
+  if (!j.ok) {
+    if (j.auth && code === S.settings.code) S.authBad = true;
+    throw err(j.error || 'Ismeretlen hiba', j.auth ? 'auth' : null);
+  }
+  if (code === S.settings.code) S.authBad = false;
   return j;
 }
 
@@ -588,6 +599,7 @@ function sync(opts = {}) {
 }
 async function doSync({ upload = S.settings.autoUpload, only = null, manual = false } = {}) {
   if (!S.settings.code) return;
+  if (S.authBad && !manual) return; // elutasított kód: csak a Frissítés gomb (vagy új kód) próbálja újra
   if (!navigator.onLine) { S.syncErr = 'Nincs internet – a képek és jelölések a telefonon várnak.'; refresh(); if (manual) toast('Nincs internet'); return; }
   setNet('sync');
   let up = null;
@@ -599,6 +611,7 @@ async function doSync({ upload = S.settings.autoUpload, only = null, manual = fa
     // Fotózás közben (az utolsó 2 percben kép ment fel) a projektlistát legfeljebb 5 percenként kérjük le.
     const busyShooting = !manual && Date.now() - lastUpAt < 120e3;
     if (!busyShooting || Date.now() - S.lastFetch > 5 * 60e3) { await fetchProjects(); S.lastFetch = Date.now(); }
+    await szemleCleanup();
     S.lastSync = Date.now(); S.syncErr = up && up.failed ? `${up.failed} kép feltöltése nem sikerült: ${up.lastErr}` : '';
     kvSet('lastSync', S.lastSync);
     if (manual) toast(up && up.done ? `${up.done} kép feltöltve ✓` : 'Frissítve ✓');
@@ -626,7 +639,7 @@ function uploadRun(only) {
   return upRun;
 }
 function kickUpload() {
-  if (!S.settings.code || !navigator.onLine) return;
+  if (!S.settings.code || !navigator.onLine || S.authBad) return;
   const running = !!upRun;
   const p = uploadRun();
   if (running) return; // a futó kör felveszi az új képet
@@ -651,7 +664,7 @@ async function uploadPending(only) {
   const one = async p => {
     const proj = findProject(p.project) || {}, pt = proj.points?.find(x => x.id === p.point) || {};
     try {
-      const j = await postJson({ action: 'upload', fast: true, project: p.project, tervszam: proj.tervszam || '', munka: proj.munka || '',
+      const j = await postJson({ action: 'upload', fast: true, project: p.project, tervszam: proj.tervszam || '', munka: proj.munka || '', szemle: proj.szemle,
         point: p.point, name: p.name, uuid: p.uuid, data: await blobToB64(p.blob),
         meta: { time: p.time, lat: p.lat, lon: p.lon, acc: p.acc, eovY: p.eovY, eovX: p.eovX, heading: p.heading,
           type: pt.type || '', py: pt.y ?? null, px: pt.x ?? null, depth: pt.depth ?? null, listNote: pt.note || '', listKozmu: pt.kozmu || '' } });
@@ -688,9 +701,53 @@ async function uploadPending(only) {
 }
 async function fetchProjects() {
   const j = await postJson({ action: 'projects' });
-  S.me = { name: j.name || '', team: j.team || '', warning: j.warning || '' };
+  S.me = { name: j.name || '', team: j.team || '', warning: j.warning || '', admin: !!j.admin, szemle: !!j.szemle };
   await kvSet('me', S.me);
   await mergeProjects(j.projects || []);
+}
+
+// ================= Gyors szemle (v0.5.4) =================
+/* A szemle a telefonon egy saját „projekt” (source: 'szemle'), egy „Általános” ponttal. A szerver az első
+   jelölésnél / képnél veszi nyilvántartásba (_Szemlék/<dátum>_<helyszín>). Ha minden képe fent van és nincs váró
+   jelölés, 10 nap múlva magától eltűnik a telefonról; a „Szemle lezárása” gomb azonnal eltávolítja. */
+const SZEMLE_DAYS = 10, SZEMLE_POINT = 'Általános';
+const isSzemle = p => p?.source === 'szemle';
+const pTitle = p => isSzemle(p) ? `Szemle: ${p.szemle.helyszin}` : p.name;
+async function createSzemle(helyszin, note) {
+  const fix = freshFix(), e = fix ? EOV(fix.lat, fix.lon) : null, now = new Date();
+  const day = now.toLocaleDateString('sv-SE'); // ÉÉÉÉ-HH-NN
+  const safe = helyszin.replace(/[\\/:*?"<>|]/g, '_').trim();
+  let name = `Szemle_${day}_${safe}`;
+  for (let n = 2; findProject(name); n++) name = `Szemle_${day}_${safe}_${n}`;
+  const sz = { id: newUuid(), helyszin, note, at: now.toISOString(), by: S.me?.name || '',
+    eovY: e ? Math.round(e.y * 100) / 100 : null, eovX: e ? Math.round(e.x * 100) / 100 : null };
+  const p = { name, tervszam: '', munka: name, source: 'szemle', closed: false, szemle: sz, status: {},
+    points: [{ id: SZEMLE_POINT, type: 'szemle', y: sz.eovY, x: sz.eovX, depth: null, note, field: true, local: true }] };
+  S.projects.push(p);
+  await enqueue(p, SZEMLE_POINT, 'szemle', null, null); // nyilvántartásba vétel (kép nélkül is)
+  return p;
+}
+/** A 10 napja teljesen feltöltött szemlék eltávolítása (a feltöltött képekkel együtt). */
+async function szemleCleanup() {
+  const list = S.projects.filter(isSzemle);
+  if (!list.length) return;
+  const counts = await photoCounts(), now = Date.now();
+  let changed = false;
+  for (const p of list) {
+    const unsent = p.points.some(pt => counts[pk(p.name, pt.id)]?.unsent) || S.queue.some(q => q.project === p.name);
+    if (unsent) { if (p.allUpAt) { delete p.allUpAt; changed = true; } continue; }
+    if (!p.allUpAt) { p.allUpAt = now; changed = true; continue; }
+    if (now - p.allUpAt > SZEMLE_DAYS * 864e5) { await dropPhotos(p.name); S.projects = S.projects.filter(x => x !== p); changed = true; }
+  }
+  if (changed) await saveProjects();
+}
+async function saveSzemle() {
+  const h = $('#szHely').value.trim();
+  if (!h) { $('#szHely').focus(); return; }
+  const p = await createSzemle(h, $('#szNote').value.trim());
+  $('#dlgSzemle').close();
+  toast('Szemle elindítva');
+  go({ s: 'point', p: p.name, id: SZEMLE_POINT });
 }
 /** A szerver listáinak beépítése. A helyi, még fel nem töltött munka soha nem vész el. */
 async function mergeProjects(list) {
@@ -842,7 +899,7 @@ async function plistUpdate() {
 function refresh() {
   const a = document.activeElement;
   if (a && $('#view').contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { dirty = true; return; }
-  if ($('#dlgNew').open) { dirty = true; return; }
+  if ($('#dlgNew').open || $('#dlgSzemle').open) { dirty = true; return; }
   render();
 }
 async function render() {
@@ -872,20 +929,38 @@ SCREENS.projects = (r, counts) => {
     <div class="card">
       <h2>Belépés</h2>
       <p>Írd be az irodától kapott <b>személyes kódot</b>. Elég egyszer: a telefon megjegyzi.</p>
-      <label class="fld">Hozzáférési kód<input id="loginCode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="pl. k7m2-x9qa"></label>
+      <label class="fld">Hozzáférési kód<input id="loginCode" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="••••-••••"></label>
+      <label class="row"><input type="checkbox" data-act="show-code" data-for="loginCode"> Kód megjelenítése</label>
       <button class="btn" data-act="login">Belépés</button>
     </div>
     ${SHOW_IMPORT ? `<p class="hint">Internet nélkül is dolgozhatsz: a feltáráslista kézzel is betölthető (CSV vagy Excel).</p>
     <button class="btn secondary" data-act="import">Lista betöltése kézzel</button>` : ''}
     ${S.projects.length ? projectCards(counts) : ''}` };
-  const me = S.me;
-  return { title: 'Projektek', sub: me ? me.name : '', html: `
+  const me = S.me, hasProj = S.projects.some(p => !isSzemle(p)), szl = S.projects.filter(isSzemle);
+  return { title: 'Projektek', sub: me ? me.name + (me.admin ? ' · Admin' : '') : '', html: `
     ${me?.warning ? `<p class="msg bad">${esc(me.warning)}</p>` : ''}
+    ${S.authBad ? '<p class="msg bad">A szerver nem fogadja el a kódodat (hibás vagy letiltott). Szólj az irodának, vagy írd be az új kódot a Beállításokban (⚙).</p>' : ''}
     ${changesBox()}
     ${syncLine()}
-    ${S.projects.length ? projectCards(counts) : `<div class="card empty"><p><b>Nincs projekted.</b></p><p class="hint">Az iroda a Projektek lapon osztja ki a listákat a csapatodnak.${SHOW_IMPORT ? ' Ha nincs internet, a listát kézzel is betöltheted.' : ''}</p></div>`}
+    ${me?.szemle ? '<button class="btn secondary" data-act="szemle-new">🔎 Gyors szemle (tervszám nélkül)</button>' : ''}
+    ${szl.length ? `<h2 class="sect">Helyszíni szemlék</h2>${szemleCards(szl, counts)}` : ''}
+    ${hasProj ? `${szl.length ? '<h2 class="sect">Projektek</h2>' : ''}${projectCards(counts)}` : `<div class="card empty"><p><b>Nincs projekted.</b></p><p class="hint">Az iroda a Projektek lapon osztja ki a listákat a csapatodnak.${SHOW_IMPORT ? ' Ha nincs internet, a listát kézzel is betöltheted.' : ''}</p></div>`}
     ${SHOW_IMPORT ? '<button class="btn secondary" data-act="import">Lista betöltése kézzel (CSV / Excel)</button>' : ''}` };
 };
+function szemleCards(list, counts) {
+  return `<ul class="cards">${[...list].sort((a, b) => b.szemle.at.localeCompare(a.szemle.at)).map(p => {
+    let n = 0, waiting = 0;
+    for (const pt of p.points) { const c = counts[pk(p.name, pt.id)]; n += c?.n || 0; waiting += c?.unsent || 0; }
+    const left = p.allUpAt ? Math.max(1, Math.ceil((p.allUpAt + SZEMLE_DAYS * 864e5 - Date.now()) / 864e5)) : null;
+    return `<li><button class="pcard szcard" data-act="open-project" data-p="${esc(p.name)}">
+      <span class="pname">🔎 ${esc(p.szemle.helyszin)}</span>
+      <span class="pmeta">${fmtWhen(p.szemle.at)} · ${p.points.length} pont · ${n} kép</span>
+      <span class="chips">${waiting ? `<em class="chip warn">⇪ ${waiting} kép vár</em>` : n ? '<em class="chip ok">✓ minden kép fent</em>' : ''}${left ? `<em class="chip">${left} nap múlva eltűnik</em>` : ''}</span>
+    </button></li>`;
+  }).join('')}</ul>`;
+}
+/** v0.5.4: kész-e a pont – a saját jelölés, vagy (Adminnál) egy másik csapaté. */
+const isDone = s => !!(s.done || s.others?.done);
 /** v0.5.3: a kézi listabetöltés (CSV / Excel) rejtve – a kód megmaradt, true-ra állítva visszajön (gombok + súgó). */
 const SHOW_IMPORT = false;
 function syncLine() {
@@ -899,7 +974,7 @@ function syncLine() {
 function typeSummary(p) {
   const by = {};
   for (const pt of p.points) {
-    if (pt.removed || pstat(p, pt.id).done) continue;
+    if (pt.removed || isDone(pstat(p, pt.id))) continue;
     const t = String(pt.type || '').trim(), k = t.toLowerCase() || '—';
     (by[k] || (by[k] = { name: t ? t[0].toUpperCase() + t.slice(1) : '', n: 0 })).n++;
   }
@@ -908,20 +983,20 @@ function typeSummary(p) {
   return list.map(x => x.name ? `<b>${esc(x.name)}</b> ${x.n}` : `típus nélkül ${x.n}`).join(' · ');
 }
 function projectCards(counts) {
-  const list = [...S.projects].sort((a, b) => (a.closed - b.closed) || a.name.localeCompare(b.name, 'hu', { numeric: true }));
+  const list = S.projects.filter(p => !isSzemle(p)).sort((a, b) => (a.closed - b.closed) || a.name.localeCompare(b.name, 'hu', { numeric: true }));
   return `<ul class="cards">${list.map(p => {
-    let done = 0, shot = 0, waiting = 0;
+    let done = 0, own = 0, shot = 0, waiting = 0;
     for (const pt of p.points) {
       const s = pstat(p, pt.id), c = counts[pk(p.name, pt.id)];
-      if (s.done) done++;
-      if (s.photos || c?.n) shot++;
+      if (isDone(s)) { done++; if (s.done) own++; } // v0.5.4 Admin: a többi csapat jelölése is számít
+      if (s.photos || s.others?.photos || c?.n) shot++;
       waiting += c?.unsent || 0;
     }
-    const total = p.points.length, pct = total ? Math.round(done / total * 100) : 0;
+    const total = p.points.length, pct = total ? Math.round(done / total * 100) : 0, pOwn = total ? Math.round(own / total * 100) : 0;
     return `<li><button class="pcard" data-act="open-project" data-p="${esc(p.name)}">
       <span class="pname">${esc(p.name)}</span>
       <span class="pmeta">${typeSummary(p)}</span>
-      <span class="pbar"><i style="width:${pct}%"></i></span>
+      <span class="pbar"><i style="width:${pOwn}%"></i>${pct > pOwn ? `<i class="oth" style="width:${pct - pOwn}%"></i>` : ''}</span>
       <span class="pnums"><b>${done} / ${total}</b> kész · ${shot} lefotózva</span>
       <span class="chips">${unseenChanges().some(c => c.project === p.name) ? '<em class="chip new">🔔 változott</em>' : ''}${waiting ? `<em class="chip warn">⇪ ${waiting} kép vár</em>` : ''}${p.closed ? '<em class="chip bad">LEZÁRT – a feltöltés után eltűnik</em>' : ''}${p.error ? `<em class="chip bad">${esc(p.error)}</em>` : ''}</span>
     </button></li>`;
@@ -931,17 +1006,21 @@ function projectCards(counts) {
 SCREENS.project = (r, counts) => {
   const p = findProject(r.p);
   if (!p) return SCREENS.projects(r, counts);
-  const f = S.filter;
-  return { title: p.name, sub: p.source === 'manual' ? 'kézzel betöltött lista' : '', back: true, html: `
+  const f = S.filter, sz = isSzemle(p);
+  const sub = sz ? `helyszíni szemle · ${fmtWhen(p.szemle.at)}` : p.source === 'manual' ? 'kézzel betöltött lista' : S.me?.admin ? 'Admin nézet: minden csapat jelölése' : '';
+  return { title: pTitle(p), sub, back: true, html: `
     ${p.closed ? '<p class="msg bad">A projektet az iroda lezárta. A még fel nem töltött képeket töltsd fel; utána eltűnik a telefonról.</p>' : ''}
     ${p.error ? `<p class="msg bad">${esc(p.error)}</p>` : ''}
+    ${sz && p.szemle.note ? `<div class="card info"><p class="note">${esc(p.szemle.note)}</p></div>` : ''}
     <div class="searchrow">
       <input id="search" type="search" placeholder="Keresés jelre, típusra…" value="${esc(S.search)}" autocomplete="off" data-input="search">
-      ${p.closed ? '' : '<button class="btn small" data-act="new-point" aria-label="Új feltárás felvétele">＋ Új</button>'}
+      ${p.closed ? '' : '<button class="btn small" data-act="new-point" aria-label="Új pont felvétele">＋ Új</button>'}
     </div>
-    <div class="seg">${[['all', 'Mind'], ['todo', 'Hátravan'], ['done', 'Kész']].map(([k, l]) => `<button data-act="filter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    ${sz ? '' : `<div class="seg">${[['all', 'Mind'], ['todo', 'Hátravan'], ['done', 'Kész']].map(([k, l]) => `<button data-act="filter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>`}
     <div class="seg">${[['id', 'Jel szerint'], ['near', '📍 Legközelebb']].map(([k, l]) => `<button data-act="sort" data-o="${k}" class="${S.settings.sort === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <ul id="plist" class="plist">${pointRows(p, counts)}</ul>
+    ${sz ? `<p class="hint">Ha minden kép fent van, a szemle ${SZEMLE_DAYS} nap múlva magától eltűnik a telefonról (a Drive-on megmarad).</p>
+      <button class="btn danger" data-act="szemle-close">Szemle lezárása (eltávolítás a telefonról)</button>` : ''}
     ${p.source === 'manual' ? '<button class="btn danger" data-act="remove-project">Projekt eltávolítása a telefonról</button>' : ''}` };
   // v0.5.3: a projekt szintű galéria-gomb kikerült (a pont képernyő alján van, a ZIP-küldéssel együtt)
 };
@@ -968,16 +1047,19 @@ function pointRows(p, counts) {
     .map(pt => ({ pt, s: pstat(p, pt.id), c: counts[pk(p.name, pt.id)] || { n: 0, unsent: 0 },
       d: here && pt.y != null && pt.x != null ? Math.hypot(pt.y - here.y, pt.x - here.x) : null,
       b: here && pt.y != null && pt.x != null ? (Math.atan2(pt.y - here.y, pt.x - here.x) * 180 / Math.PI + 360) % 360 : null }))
-    .filter(x => S.filter === 'all' || (S.filter === 'done') === !!x.s.done)
+    .filter(x => S.filter === 'all' || isSzemle(p) || (S.filter === 'done') === isDone(x.s))
     .sort(here ? (a, b) => (a.d == null) - (b.d == null) || (a.d ?? 0) - (b.d ?? 0) || byId(a, b) : byId);
   const head = nearSort() && !here ? `<li class="hint">${gpsErr && !fix ? 'GPS: ' + esc(gpsErr) : 'GPS-hely keresése… addig jel szerinti a sorrend.'}</li>` : '';
   if (!rows.length) return head + `<li class="hint">Nincs ilyen feltárás.</li>`;
   return head + rows.map(({ pt, s, c, d, b }) => {
     const info = [pt.type, pt.depth != null ? `${String(pt.depth).replace('.', ',')} m` : '', pt.field ? 'terepi pont' : '', pt.removed ? 'törölve a listából' : ''].filter(Boolean).join(' · ');
     const other = s.lastBy && s.lastBy !== me ? `${esc(s.lastBy)}: ${s.photos} kép · ${fmtWhen(s.lastAt)}` : s.photos ? `${s.photos} kép a szerveren` : '';
-    return `<li><button class="prow ${s.done ? 'isdone' : ''}" data-act="open-point" data-id="${esc(pt.id)}">
-      <span class="pl"><b class="jel">${esc(pt.id)}</b>${info ? `<small>${esc(info)}</small>` : ''}${pt.kozmu ? `<small class="kozmu">⚡ ${esc(pt.kozmu)}</small>` : ''}${pt.note ? `<small>${esc(pt.note)}</small>` : ''}${s.note ? `<small class="team">📝 ${esc(s.note)}</small>` : ''}${other ? `<small class="team">${other}</small>` : ''}</span>
-      <span class="pr">${(m => m ? `<em class="chip new">${{ new: 'ÚJ', moved: 'ÚJ EOV', mod: 'MÓDOSULT' }[m]}</em>` : '')(markOf(p.name, pt.id))}${d != null ? `<em class="chip dist">${d < Math.max(3, fix.acc) ? 'itt vagy' : `${fmtDist(d)} ${compass8(b)}`}</em>` : ''}${s.done ? '<em class="chip ok">✓ KÉSZ</em>' : ''}${c.n ? `<em class="chip">📷 ${c.n}</em>` : ''}${c.unsent ? `<em class="chip warn">⇪ ${c.unsent}</em>` : ''}</span>
+    // v0.5.4 Admin: a többi csapat jelölése (csak olvasásra) – körvonalas pipa, név és idő
+    const o = s.others, oth = o && (o.done || o.photos) ? (o.done ? `✓ ${esc(o.team || '')}: ${esc(o.doneBy || '')} · ${fmtWhen(o.doneAt)}` : `${esc(o.lastBy || '')}: ${o.photos} kép · ${fmtWhen(o.lastAt)}`) : '';
+    const rowCls = s.done ? 'isdone' : o?.done ? 'othdone' : '';
+    return `<li><button class="prow ${rowCls}" data-act="open-point" data-id="${esc(pt.id)}">
+      <span class="pl"><b class="jel">${esc(pt.id)}</b>${info ? `<small>${esc(info)}</small>` : ''}${pt.kozmu ? `<small class="kozmu">⚡ ${esc(pt.kozmu)}</small>` : ''}${pt.note ? `<small>${esc(pt.note)}</small>` : ''}${s.note ? `<small class="team">📝 ${esc(s.note)}</small>` : ''}${other ? `<small class="team">${other}</small>` : ''}${oth ? `<small class="team oth">${oth}</small>` : ''}</span>
+      <span class="pr">${(m => m ? `<em class="chip new">${{ new: 'ÚJ', moved: 'ÚJ EOV', mod: 'MÓDOSULT' }[m]}</em>` : '')(markOf(p.name, pt.id))}${d != null ? `<em class="chip dist">${d < Math.max(3, fix.acc) ? 'itt vagy' : `${fmtDist(d)} ${compass8(b)}`}</em>` : ''}${s.done ? '<em class="chip ok">✓ KÉSZ</em>' : o?.done ? '<em class="chip okout">✓ KÉSZ</em>' : ''}${c.n ? `<em class="chip">📷 ${c.n}</em>` : ''}${c.unsent ? `<em class="chip warn">⇪ ${c.unsent}</em>` : ''}</span>
     </button></li>`;
   }).join('');
 }
@@ -985,12 +1067,13 @@ function pointRows(p, counts) {
 SCREENS.point = (r, counts) => {
   const p = findProject(r.p), pt = p?.points.find(x => x.id === r.id);
   if (!pt) return SCREENS.project(r, counts);
-  const s = pstat(p, pt.id), me = S.me?.name;
-  const team = s.photos ? `A szerveren <b>${s.photos} kép</b> van erről a pontról.` : 'A szerveren még nincs kép erről a pontról.';
+  const s = pstat(p, pt.id), me = S.me?.name, sz = isSzemle(p), o = s.others;
+  const team = (s.photos ? `A szerveren <b>${s.photos} kép</b> van erről a pontról.` : 'A szerveren még nincs kép erről a pontról.')
+    + (o && (o.done || o.photos) ? `<br><span class="oth">Másik csapat: ${o.photos} kép${o.done ? ` · <b>✓ késznek jelölte</b> ${esc(o.doneBy || '')} (${esc(o.team || '')}), ${fmtWhen(o.doneAt)}` : ''} – ezt csak látod, nem módosíthatod.</span>` : '');
   const mk = markInfo(p.name, pt.id), ch = f => mk && mk.f.includes(f) ? ' chg' : ''; // v0.5.3: a módosult adat kiemelve
-  const done = p.points.filter(x => pstat(p, x.id).done).length;
+  const done = p.points.filter(x => isDone(pstat(p, x.id))).length;
   const depth = pt.depth != null ? `<span class="${ch('mélység').trim()}">Mélység ${String(pt.depth).replace('.', ',')} m</span>` : '';
-  return { title: p.name, sub: `${done} / ${p.points.length} pont kész`, back: true, html: `
+  return { title: pTitle(p), sub: sz ? `helyszíni szemle · ${p.points.length} pont` : `${done} / ${p.points.length} pont kész`, back: true, html: `
     ${mk ? `<p class="msg info">🔔 ${esc(markText(mk))}</p>` : ''}
     ${pt.removed ? '<p class="msg warn">Ezt a pontot az iroda törölte a listából. A még fel nem töltött képei feltöltés után eltűnnek a telefonról.</p>' : ''}
     <div class="card info">
@@ -1015,8 +1098,8 @@ SCREENS.point = (r, counts) => {
       <label class="fld">Megjegyzés<textarea id="ptNote" rows="3">${esc(s.note || '')}</textarea></label>
       ${s.note && s.noteBy ? `<p class="hint">Utoljára: ${esc(s.noteBy === me ? 'te' : s.noteBy)}, ${fmtWhen(s.noteAt)}</p>` : ''}
       <button class="btn secondary" data-act="save-note">Megjegyzés mentése</button>
-      <button class="btn ${s.done ? 'okbtn' : 'secondary'}" data-act="toggle-done">${s.done ? '✓ KÉSZ' : 'Megjelölés késznek'}</button>
-      ${s.done ? `<p class="hint">Kész: ${esc(s.doneBy === me ? 'te' : s.doneBy || '')}, ${fmtWhen(s.doneAt)}${s.pending ? ' · még nincs elküldve' : ''} — koppints a gombra a visszavonáshoz.</p>` : ''}
+      ${sz ? '' : `<button class="btn ${s.done ? 'okbtn' : 'secondary'}" data-act="toggle-done">${s.done ? '✓ KÉSZ' : 'Megjelölés késznek'}</button>
+      ${s.done ? `<p class="hint">Kész: ${esc(s.doneBy === me ? 'te' : s.doneBy || '')}, ${fmtWhen(s.doneAt)}${s.pending ? ' · még nincs elküldve' : ''} — koppints a gombra a visszavonáshoz.</p>` : ''}`}
     </div>
     <div id="galBtn"></div>`,
     after: () => renderPhotos(p, pt) };
@@ -1078,8 +1161,9 @@ function liveUpdate() {
     c.className = 'gps' + (fix && fix.acc > 20 ? ' warn' : e ? ' good' : '');
     c.hidden = !html;
   }
-  const ng = $('#newGps');
-  if (ng && $('#dlgNew').open) {
+  for (const [gid, did] of [['#newGps', '#dlgNew'], ['#szGps', '#dlgSzemle']]) {
+    const ng = $(gid);
+    if (!ng || !$(did).open) continue;
     const fix = freshFix();
     if (fix) { const e = EOV(fix.lat, fix.lon); ng.textContent = `EOV Y ${fmt0(e.y)} · X ${fmt0(e.x)} (±${Math.round(fix.acc)} m)`; }
     else ng.textContent = gpsErr ? 'GPS: ' + gpsErr : 'GPS: helymeghatározás folyamatban…';
@@ -1091,7 +1175,7 @@ SCREENS.upload = (r, counts) => {
   for (const p of S.projects) for (const pt of p.points) {
     const c = counts[pk(p.name, pt.id)];
     if (!c || !c.n) continue;
-    const b = by[p.name] || (by[p.name] = { n: 0, unsent: 0, bytes: 0, pts: [] });
+    const b = by[p.name] || (by[p.name] = { n: 0, unsent: 0, bytes: 0, pts: [], title: pTitle(p) });
     b.n += c.n; b.unsent += c.unsent; b.bytes += c.bytes;
     if (c.unsent) b.pts.push(`${pt.id}: ${c.unsent}`);
   }
@@ -1103,7 +1187,7 @@ SCREENS.upload = (r, counts) => {
       : '<p class="msg ok">✓ Minden kép fent van az irodai tárhelyen.</p>'}
     ${S.queue.length ? `<p class="hint">${S.queue.length} jelölés (kész / megjegyzés / új pont) vár elküldésre.</p>` : ''}
     <ul class="cards">${Object.keys(by).sort().map(name => { const b = by[name]; return `<li class="card">
-      <p class="pname">${esc(name)}</p>
+      <p class="pname">${esc(b.title)}</p>
       ${b.unsent ? `<p><b>${b.unsent} kép vár</b> · ${fmtMB(b.bytes)} · összesen ${b.n} kép</p><p class="hint">${esc(b.pts.join(' · '))}</p>
         <button class="btn" data-act="upload-proj" data-p="${esc(name)}">Feltöltés</button>`
         : `<p class="ok">✓ mind a ${b.n} kép fent van</p>`}
@@ -1151,6 +1235,17 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
     <p>20 MB fölött az e-mail általában nem megy át – ilyenkor inkább a feltöltést használd.</p>
     <h2>Új feltárás a terepen</h2>
     <p>A projekt listájának tetején, a kereső mellett: <b>＋ Új</b> (jel, típus, a jelenlegi GPS-hely, megjegyzés). Az iroda is látja.</p>
+    <h2>Gyors szemle (tervszám nélkül)</h2>
+    <p>Ha az irodától jogot kaptál, a Projektek oldalon <b>🔎 Gyors szemle</b> gomb van. Add meg a helyszín nevét (és ha
+      kell, megjegyzést): a dátum, az idő, a GPS-hely és a neved magától kitöltődik. A szemle egy „Általános” ponttal indul;
+      a <b>＋ Új</b> gombbal további pontok vehetők fel. A képek a szokásos módon feltöltődnek (az iroda a Szemlék
+      lapon és a napi összefoglalóban látja). Ha minden kép fent van, a szemle 10 nap múlva magától eltűnik a telefonról;
+      a <b>Szemle lezárása</b> gombbal azonnal is eltávolítható.</p>
+    ${S.me?.admin ? `<h2>Admin nézet</h2>
+    <p>A projekten a számláló és a csík a többi csapat kész-jelöléseit is mutatja (sötétzöld: a tiéd, világoszöld: a
+      többi csapaté). A listában a másik csapat által késznek jelölt pont körvonalas <b>✓ KÉSZ</b> jelet kap, a csapat, a
+      név és az idő látszik. Ezeket csak látod, nem vonhatod vissza. A te jelöléseidet és képeidet a csapatok nem látják
+      (a képeid az „Admin” mappába kerülnek).</p>` : ''}
     <h2>Ha az iroda módosítja a listát</h2>
     <p>Frissítéskor az app összeveti a listát az előzővel. Ha új projekt, új pont, törölt pont, új koordináta vagy
       módosult adat érkezett, a Projektek oldal tetején <b>🔔 Változás</b> sáv jelenik meg (a Projektek menüponton
@@ -1191,9 +1286,9 @@ SCREENS.settings = () => {
     <div class="card">
       <h2>Hozzáférés</h2>
       ${S.me ? `<p>Belépve: <b>${esc(S.me.name)}</b>${S.me.team ? ` · csapat: <b>${esc(S.me.team)}</b>` : ''}</p>` : ''}
-      <label class="fld">Hozzáférési kód<input id="setCode" type="text" value="${esc(st.code)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="fld">Hozzáférési kód<input id="setCode" type="password" value="${esc(st.code)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="row"><input type="checkbox" data-act="show-code" data-for="setCode"> Kód megjelenítése</label>
       <button class="btn small secondary" data-act="ping">Kapcsolat ellenőrzése</button>
-      <label class="fld">Feltöltési cím (csak ha az irodától ilyet kaptál)<input id="setUrl" type="url" value="${esc(st.uploadUrl || APP_CONFIG.uploadUrl)}" autocomplete="off"></label>
     </div>
     <div class="card">
       <h2>Fotók</h2>
@@ -1239,7 +1334,7 @@ const ACT = {
     busy(true, 'Ellenőrzés…');
     try {
       const j = await postJson({ action: 'ping' }, code);
-      S.settings.code = code; S.me = { name: j.name || '', team: j.team || '' };
+      S.settings.code = code; S.authBad = false; S.me = { name: j.name || '', team: j.team || '', admin: !!j.admin, szemle: !!j.szemle };
       await kvSet('settings', S.settings); await kvSet('me', S.me);
       toast(`Üdv, ${j.name || 'kolléga'}!`);
     } catch (e) { alert('Sikertelen belépés: ' + e.message); return; }
@@ -1263,7 +1358,23 @@ const ACT = {
   },
   'new-point': () => {
     $('#frmNew').reset(); $('#newUseGps').checked = true; startGps();
+    if (isSzemle(curProject())) $('#newType').value = 'szemle';
     $('#dlgNew').showModal(); liveUpdate();
+  },
+  // v0.5.4: a kód csillagozva látszik; a jelölőnégyzettel megjeleníthető
+  'show-code': el => { const i = $('#' + el.dataset.for); if (i) i.type = el.checked ? 'text' : 'password'; },
+  'szemle-new': () => {
+    if (!S.me?.szemle) { toast('Nincs jogosultságod szemlét indítani'); return; }
+    $('#frmSzemle').reset(); startGps();
+    $('#dlgSzemle').showModal(); liveUpdate();
+  },
+  'szemle-close': async () => {
+    const p = curProject(), list = await photosOfProject(p.name), unsent = list.filter(x => !x.uploaded).length;
+    if (unsent || S.queue.some(q => q.project === p.name)) { alert(`Előbb töltsd fel a szemle képeit (${unsent} kép vár)! A lezárás csak utána lehetséges.`); return; }
+    if (!confirm('Lezárod a szemlét? A telefonról eltűnik a képeivel együtt; a feltöltött képek a Drive-on megmaradnak.')) return;
+    for (const x of list) await photoDel(x.id);
+    S.projects = S.projects.filter(x => x !== p); await saveProjects();
+    toast('Szemle lezárva'); go({ s: 'projects' }, false);
   },
   'remove-project': async () => {
     const p = curProject(), list = await photosOfProject(p.name), unsent = list.filter(x => !x.uploaded).length;
@@ -1279,19 +1390,17 @@ const ACT = {
   'upload-all': () => sync({ upload: true, manual: true }),
   'upload-proj': el => sync({ upload: true, only: el.dataset.p, manual: true }),
   'ping': async () => {
-    const saved = S.settings.uploadUrl;
-    S.settings.uploadUrl = $('#setUrl').value.trim() === APP_CONFIG.uploadUrl ? '' : $('#setUrl').value.trim();
     try { const j = await postJson({ action: 'ping' }, $('#setCode').value.trim()); alert(`A kapcsolat rendben, a kód helyes ✓\n${j.name || ''}${j.team ? ' · csapat: ' + j.team : ''}`); }
     catch (e) { alert('Sikertelen: ' + e.message); }
-    finally { S.settings.uploadUrl = saved; }
   },
   'save-settings': async () => {
-    const url = $('#setUrl').value.trim(), code = $('#setCode').value.trim(), changed = code !== S.settings.code;
-    Object.assign(S.settings, { code, uploadUrl: url === APP_CONFIG.uploadUrl ? '' : url, autoUpload: $('#setAuto').checked,
+    const code = $('#setCode').value.trim(), changed = code !== S.settings.code;
+    Object.assign(S.settings, { code, autoUpload: $('#setAuto').checked,
       watermark: $('#setWm').checked, maxPx: +$('#setMaxPx').value, targetKB: +$('#setTarget').value });
+    delete S.settings.uploadUrl; // v0.5.4: a régi egyéni feltöltési cím törlése
     await kvSet('settings', S.settings);
-    if (changed) { S.me = null; await kvDel('me'); }
-    toast('Mentve'); history.back(); sync();
+    if (changed) { S.me = null; S.authBad = false; await kvDel('me'); }
+    toast('Mentve'); history.back(); sync({ manual: changed });
   },
   'wipe': async () => {
     const unsent = (await photosAll()).filter(p => !p.uploaded).length;
@@ -1361,7 +1470,7 @@ function bind() {
     const v = e.target.closest('[data-view]');
     if (v) { openViewer(+v.dataset.view); return; }
     const el = e.target.closest('[data-act]');
-    if (el && ACT[el.dataset.act]) { e.preventDefault(); ACT[el.dataset.act](el, e); }
+    if (el && ACT[el.dataset.act]) { if (el.type !== 'checkbox') e.preventDefault(); ACT[el.dataset.act](el, e); }
   });
   view.addEventListener('input', e => {
     if (e.target.dataset.input === 'search') {
@@ -1385,6 +1494,8 @@ function bind() {
   // mezőket a böngésző jelzi (a preventDefault miatt a reportValidity-t külön kell hívni).
   $('#btnNewOk').onclick = e => { e.preventDefault(); if ($('#frmNew').reportValidity()) saveNewPoint(); };
   $('#dlgNew').addEventListener('close', () => { if (!needGps()) stopGps(); if (dirty) refresh(); });
+  $('#btnSzOk').onclick = e => { e.preventDefault(); if ($('#frmSzemle').reportValidity()) saveSzemle(); }; // v0.5.4
+  $('#dlgSzemle').addEventListener('close', () => { if (!needGps()) stopGps(); if (dirty) refresh(); });
   view.addEventListener('pointerdown', () => { lastTouch = Date.now(); });
   window.addEventListener('online', () => { setNet(); sync(); });
   window.addEventListener('offline', () => { setNet(); refresh(); });
@@ -1425,6 +1536,7 @@ async function init() {
   S.changes = (await kvGet('changes')) || []; S.marks = (await kvGet('marks')) || {};
   S.me = (await kvGet('me')) || null;
   S.lastSync = (await kvGet('lastSync')) || 0;
+  if (S.settings.uploadUrl) { delete S.settings.uploadUrl; await kvSet('settings', S.settings); } // v0.5.4: nincs egyéni cím
   await migrateV03();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {

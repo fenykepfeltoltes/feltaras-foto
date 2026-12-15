@@ -81,12 +81,18 @@ p{margin:6px 0}
 .pcard{display:flex;flex-direction:column;gap:4px;width:100%;text-align:left;background:var(--card);color:var(--ink);border:var(--border) solid var(--line);border-radius:var(--radius);padding:14px;margin:0 0 12px;font-size:var(--fs);cursor:pointer}
 .pname{font-size:var(--fs-big);font-weight:800;word-break:break-word}
 .pmeta{color:var(--muted);font-size:var(--fs-small)}.pmeta b{color:var(--brand)}.pmeta .ok{color:var(--ok);font-weight:700}
-.pbar{display:block;height:10px;background:var(--track);border:1px solid var(--line-soft);border-radius:6px;overflow:hidden;margin:4px 0}
-.pbar i{display:block;height:100%;background:#23914f}
+.pbar{display:flex;height:10px;background:var(--track);border:1px solid var(--line-soft);border-radius:6px;overflow:hidden;margin:4px 0}
+.pbar i{display:block;flex:none;height:100%;background:#23914f}
+.pbar i.oth{background:#8fd1a6} /* v0.5.4 Admin: a többi csapat kész pontjai (világosabb zöld) */
+.chip.okout{background:transparent;border-color:#23914f;color:var(--ok)} /* másik csapat kész-jelölése: körvonalas pipa */
+.prow.othdone{border-color:#8fd1a6;border-style:dashed}
+.pl small.oth,.hint .oth{color:var(--ok);font-weight:600}
+h2.sect{font-size:var(--fs);color:var(--muted);margin:16px 2px 4px;text-transform:uppercase;letter-spacing:.04em}
+.szcard .pname{color:var(--brand)}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
 
 /* Feltárások listája */
-input[type=search],input[type=text],input[type=url],select,textarea{width:100%;padding:12px;border-radius:10px;border:var(--border) solid var(--line);background:var(--card);color:var(--ink);font:inherit}
+input[type=search],input[type=text],input[type=password],input[type=url],select,textarea{width:100%;padding:12px;border-radius:10px;border:var(--border) solid var(--line);background:var(--card);color:var(--ink);font:inherit}
 textarea{resize:vertical}
 .seg{display:flex;margin:10px 0;border:var(--border) solid var(--brand);border-radius:var(--radius);overflow:hidden}
 .seg button{flex:1;min-height:48px;border:0;background:var(--card);color:var(--brand);font-size:var(--fs);font-weight:700;cursor:pointer}
