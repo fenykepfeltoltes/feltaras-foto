@@ -7,7 +7,7 @@
  * Felépítés: adatréteg (IndexedDB) → feldolgozás (lista, EOV, GPS, iránytű, fotó, EXIF) → hálózat (szinkron)
  * → képernyők (SCREENS: képernyőnként egy render-függvény) → menü (MENU: konfigurációs lista).
  */
-const VERSION = '0.5.4';
+const VERSION = '0.5.5';
 const UPLOAD_PARALLEL = 5; // egyszerre feltöltött képek száma
 const APP_CONFIG = { uploadUrl: 'https://script.google.com/macros/s/AKfycby7rqU5VAGWoffoPg9kwCujG8dtzXiKAqlcoL8u43vSBNHM7pIoMaDF0twcZt4gwcSX/exec' };
 
@@ -1242,7 +1242,7 @@ SCREENS.help = () => ({ title: 'Súgó', sub: `v${VERSION}`, html: `
       lapon és a napi összefoglalóban látja). Ha minden kép fent van, a szemle 10 nap múlva magától eltűnik a telefonról;
       a <b>Szemle lezárása</b> gombbal azonnal is eltávolítható.</p>
     ${S.me?.admin ? `<h2>Admin nézet</h2>
-    <p>A projekten a számláló és a csík a többi csapat kész-jelöléseit is mutatja (sötétzöld: a tiéd, világoszöld: a
+    <p>A Projektek lap minden projektjét látod. A projekten a számláló és a csík a többi csapat kész-jelöléseit is mutatja (sötétzöld: a tiéd, világoszöld: a
       többi csapaté). A listában a másik csapat által késznek jelölt pont körvonalas <b>✓ KÉSZ</b> jelet kap, a csapat, a
       név és az idő látszik. Ezeket csak látod, nem vonhatod vissza. A te jelöléseidet és képeidet a csapatok nem látják
       (a képeid az „Admin” mappába kerülnek).</p>` : ''}
